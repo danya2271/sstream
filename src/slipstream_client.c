@@ -40,7 +40,8 @@ void client_sighandler(int signum) {
     should_shutdown = 1;
 }
 
-#define SLIPSTREAM_ACTIVE_POLL_INTERVAL_US 20000
+#define SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US 20000
+#define SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US 160000
 #define SLIPSTREAM_RESOLVER_CONNECT_TIMEOUT_US 10000000
 #define SLIPSTREAM_RESOLVER_PROBE_INITIAL_DELAY_US 1000000
 #define SLIPSTREAM_RESOLVER_PROBE_MAX_DELAY_US 30000000
@@ -48,7 +49,7 @@ void client_sighandler(int signum) {
 #define SLIPSTREAM_RESOLVER_SELECTION_TIMEOUT_US 5000000
 #define SLIPSTREAM_RESOLVER_SELECTION_RTT_DELTA_US 1000
 #define SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN UINT64_MAX
-#define SLIPSTREAM_RESOLVER_HEALTH_MIN_SENT_DELTA 32
+#define SLIPSTREAM_RESOLVER_HEALTH_MIN_SENT_DELTA 16
 #define SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE 200
 #define SLIPSTREAM_RESOLVER_UNHEALTHY_COOLDOWN_US 15000000
 #define SLIPSTREAM_RESOLVER_SWITCH_SCORE_MARGIN_US 250000
@@ -58,17 +59,20 @@ void client_sighandler(int signum) {
 #define SLIPSTREAM_RESOLVER_QUALITY_LOG_INTERVAL_US 2000000
 #define SLIPSTREAM_RESOLVER_MTU_MIN_BYTES 80
 #define SLIPSTREAM_RESOLVER_MTU_BAD_LOSS_PERMILLE 100
+#define SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE 250
 #define SLIPSTREAM_RESOLVER_MTU_RECOVERY_LOSS_PERMILLE 20
-#define SLIPSTREAM_RESOLVER_MTU_ADJUST_INTERVAL_US 5000000
+#define SLIPSTREAM_RESOLVER_MTU_BACKOFF_INTERVAL_US 1000000
+#define SLIPSTREAM_RESOLVER_MTU_GROW_INTERVAL_US 5000000
 #define SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES 12
 #define SLIPSTREAM_RESOLVER_MTU_GROW_STEP_BYTES 8
 #define SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW 5
+#define SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER 0x80
 #define SLIPSTREAM_RESOLVER_HEALTH_CHECK_INTERVAL_US 1000000
 #define SLIPSTREAM_RESOLVER_RESELECTION_INTERVAL_US 5000000
 #define SLIPSTREAM_RESOLVER_SAMPLE_STALE_US 12000000
 #define SLIPSTREAM_RESOLVER_FAILOVER_MIN_INTERVAL_US 8000000
 #define SLIPSTREAM_RESOLVER_ACTIVE_BAD_LOSS_PERMILLE 200
-#define SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS 4
+#define SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS 3
 
 static socklen_t slipstream_sockaddr_len(const struct sockaddr_storage* addr) {
     if (addr->ss_family == AF_INET) {
@@ -193,6 +197,7 @@ typedef struct st_slipstream_client_ctx_t {
     uint64_t resolver_failover_next_at;
     uint64_t resolver_selection_started_at;
     uint64_t resolver_selection_deadline_at;
+    uint32_t active_poll_interval_us;
 } slipstream_client_ctx_t;
 
 char* client_domain_name = NULL;
@@ -356,6 +361,36 @@ static void slipstream_client_process_control_stream(picoquic_cnx_t* cnx,
     }
 }
 
+static void slipstream_client_note_poll_activity(slipstream_client_ctx_t* client_ctx) {
+    if (client_ctx != NULL) {
+        client_ctx->active_poll_interval_us = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
+        if (client_ctx->cnx != NULL) {
+            picoquic_set_app_wake_time(client_ctx->cnx,
+                picoquic_current_time() + SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US);
+        }
+    }
+}
+
+static void slipstream_client_note_empty_poll(slipstream_client_ctx_t* client_ctx) {
+    if (client_ctx == NULL || !client_ctx->ready || client_ctx->cnx == NULL ||
+        client_ctx->first_stream == NULL) {
+        return;
+    }
+
+    uint32_t interval = client_ctx->active_poll_interval_us;
+    if (interval < SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US) {
+        interval = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
+    }
+    if (interval < SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US) {
+        interval *= 2;
+        if (interval > SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US) {
+            interval = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US;
+        }
+    }
+    client_ctx->active_poll_interval_us = interval;
+    picoquic_set_app_wake_time(client_ctx->cnx, picoquic_current_time() + interval);
+}
+
 ssize_t client_encode_segment(dns_packet_t* packet, size_t* packet_len, const unsigned char* src_buf, size_t src_buf_len) {
     char name[SLIPSTREAM_DNS_NAME_BUFSIZE];
     if (src_buf_len > client_query_payload_budget) {
@@ -500,6 +535,7 @@ ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
 
     if (query->rcode == RCODE_NAME_ERROR) {
         // returned when the server has nothing to send
+        slipstream_client_note_empty_poll((slipstream_client_ctx_t*)callback_ctx);
         return 0;
     }
 
@@ -522,6 +558,7 @@ ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     if (answer_txt->len > PICOQUIC_MAX_PACKET_SIZE) {
         return 0;
     }
+    slipstream_client_note_poll_activity((slipstream_client_ctx_t*)callback_ctx);
     memcpy(*dest_buf, answer_txt->text, answer_txt->len);
 
     return answer_txt->len;
@@ -690,7 +727,12 @@ static void slipstream_client_schedule_active_poll(slipstream_client_ctx_t* clie
         return;
     }
 
-    const uint64_t next_poll = current_time + SLIPSTREAM_ACTIVE_POLL_INTERVAL_US;
+    uint32_t interval = client_ctx->active_poll_interval_us;
+    if (interval < SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US) {
+        interval = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
+        client_ctx->active_poll_interval_us = interval;
+    }
+    const uint64_t next_poll = current_time + interval;
     if (client_ctx->cnx->app_wake_time == 0 || client_ctx->cnx->app_wake_time > next_poll) {
         picoquic_set_app_wake_time(client_ctx->cnx, next_poll);
     }
@@ -1000,12 +1042,6 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
     current_mtu = slipstream_client_clamp_adaptive_mtu(current_mtu);
     client_ctx->resolver_send_mtu[resolver_index] = current_mtu;
 
-    uint64_t last_adjusted = client_ctx->resolver_mtu_adjusted_at[resolver_index];
-    if (last_adjusted != 0 &&
-        current_time - last_adjusted < SLIPSTREAM_RESOLVER_MTU_ADJUST_INTERVAL_US) {
-        return;
-    }
-
     uint64_t loss_permille = client_ctx->resolver_loss_permille[resolver_index];
     bool cwin_collapsed = client_ctx->resolver_cwin != NULL &&
         client_ctx->resolver_cwin[resolver_index] > 0 &&
@@ -1014,9 +1050,23 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
         (cwin_collapsed && loss_permille > 0);
 
     if (bad_window) {
+        const bool sharp_loss = loss_permille >= SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE ||
+            cwin_collapsed;
+        if (!sharp_loss && client_ctx->resolver_mtu_good_windows[resolver_index] !=
+            SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER) {
+            client_ctx->resolver_mtu_good_windows[resolver_index] =
+                SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER;
+            return;
+        }
+
+        uint64_t last_adjusted = client_ctx->resolver_mtu_adjusted_at[resolver_index];
+        if (last_adjusted != 0 &&
+            current_time - last_adjusted < SLIPSTREAM_RESOLVER_MTU_BACKOFF_INTERVAL_US) {
+            return;
+        }
         size_t floor = slipstream_client_adaptive_mtu_floor();
         if (current_mtu > floor) {
-            size_t step = current_mtu / 4;
+            size_t step = current_mtu / (sharp_loss ? 3 : 5);
             if (step < SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES) {
                 step = SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES;
             }
@@ -1038,12 +1088,21 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
     }
 
     if (loss_permille <= SLIPSTREAM_RESOLVER_MTU_RECOVERY_LOSS_PERMILLE && !cwin_collapsed) {
+        if (client_ctx->resolver_mtu_good_windows[resolver_index] ==
+            SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER) {
+            client_ctx->resolver_mtu_good_windows[resolver_index] = 0;
+        }
         if (client_ctx->resolver_mtu_good_windows[resolver_index] < UINT8_MAX) {
             client_ctx->resolver_mtu_good_windows[resolver_index]++;
         }
         if (client_ctx->resolver_mtu_good_windows[resolver_index] >=
             SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW &&
             current_mtu < client_query_payload_budget) {
+            uint64_t last_adjusted = client_ctx->resolver_mtu_adjusted_at[resolver_index];
+            if (last_adjusted != 0 &&
+                current_time - last_adjusted < SLIPSTREAM_RESOLVER_MTU_GROW_INTERVAL_US) {
+                return;
+            }
             size_t next_mtu = current_mtu + SLIPSTREAM_RESOLVER_MTU_GROW_STEP_BYTES;
             if (next_mtu > client_query_payload_budget) {
                 next_mtu = client_query_payload_budget;
@@ -1708,6 +1767,7 @@ void slipstream_client_mark_active_pass(slipstream_client_ctx_t* client_ctx) {
                         (unsigned long long)stream_ctx->stream_id, stream_ctx->fd);
             }
             stream_ctx->set_active = 0;
+            slipstream_client_note_poll_activity(client_ctx);
             DBG_PRINTF("[%lu:%d] activate: stream", stream_ctx->stream_id, stream_ctx->fd);
             picoquic_mark_active_stream(client_ctx->cnx, stream_ctx->stream_id, 1, stream_ctx);
             slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
@@ -2073,6 +2133,7 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
 
         // printf("[%lu:%d] quic_recv->send %lu bytes\n", stream_id, stream_ctx->fd, length);
         if (length > 0) {
+            slipstream_client_note_poll_activity(client_ctx);
             if (slipstream_client_send_all(stream_ctx->fd, bytes, length) != 0) {
                 if (errno == EPIPE) {
                     /* Connection closed */
@@ -2354,7 +2415,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     }
     client_query_payload_budget = client_legacy_query_payload_budget;
     client_query_label_max = SLIPSTREAM_DNS_LEGACY_ENCODED_LABEL_MAX;
-    client_packed_queries_allowed = getenv("SLIPSTREAM_PACKED_QUERIES") != NULL;
+    client_packed_queries_allowed = getenv("SLIPSTREAM_DISABLE_PACKED_QUERIES") == NULL;
     int mtu = (int)client_query_payload_budget;
 
     /* Create config */
@@ -2411,6 +2472,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     client_ctx.server_addresses = server_addresses;
     client_ctx.server_address_count = server_address_count;
     client_ctx.keep_alive_interval = keep_alive_interval;
+    client_ctx.active_poll_interval_us = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
     client_ctx.reconnect_delay = 1000000;
     client_ctx.next_resolver_index = 0;
     client_ctx.resolver_probe_next_at = calloc(server_address_count, sizeof(*client_ctx.resolver_probe_next_at));

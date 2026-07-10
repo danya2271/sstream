@@ -11,7 +11,8 @@ typedef struct st_slot_t {
     struct sockaddr_storage peer_addr;
     struct sockaddr_storage local_addr;
     picoquic_cnx_t* cnx;
-    dns_rcode_t error;
+    uint16_t error;
+    uint16_t response_payload_limit;
     int path_id;
 } slot_t;
 

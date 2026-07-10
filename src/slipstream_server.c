@@ -54,6 +54,7 @@ static bool server_packed_queries_enabled = false;
 
 #define SLIPSTREAM_SERVER_CONNECTIONS_DEFAULT 1024u
 #define SLIPSTREAM_SERVER_CONNECTIONS_MAX 65535u
+#define SLIPSTREAM_DNS_SAFE_UDP_PAYLOAD 1232u
 
 #define SERVER_STREAM_LOG(...) \
     do { \
@@ -203,7 +204,7 @@ ssize_t server_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     edns.opt.type = RR_OPT;
     edns.opt.class = CLASS_UNKNOWN;
     edns.opt.ttl = 0;
-    edns.opt.udp_payload = 1232;
+    edns.opt.udp_payload = SLIPSTREAM_DNS_SAFE_UDP_PAYLOAD;
 
     dns_query_t response = {0};
     response.id = query->id;
@@ -243,12 +244,33 @@ ssize_t server_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
         DBG_PRINTF("dns_encode() = (%d) %s", rc, dns_rcode_text(rc));
         return -1;
     }
+    if (packet_len > SLIPSTREAM_DNS_SAFE_UDP_PAYLOAD) {
+        DBG_PRINTF("encoded DNS response too large: %zu", packet_len);
+        return -1;
+    }
     *dest_buf = (unsigned char*)packet;
 
     memcpy(peer_addr, &slot->peer_addr, sizeof(struct sockaddr_storage));
     memcpy(local_addr, &slot->local_addr, sizeof(struct sockaddr_storage));
 
     return packet_len;
+}
+
+static uint16_t slipstream_server_response_payload_limit(const char* qname) {
+    /* Header + question type/class + compressed TXT owner/fixed fields. The
+     * decoded names are absolute, and their DNS wire form is strlen() + 1. */
+    const size_t qname_wire_len = strlen(qname) + 1;
+    const size_t fixed_overhead = 12 + qname_wire_len + 4 + 2 + 10 + 11;
+    if (fixed_overhead >= SLIPSTREAM_DNS_SAFE_UDP_PAYLOAD) {
+        return 0;
+    }
+
+    size_t payload = SLIPSTREAM_DNS_SAFE_UDP_PAYLOAD - fixed_overhead;
+    while (payload + (payload + 254) / 255 + fixed_overhead >
+           SLIPSTREAM_DNS_SAFE_UDP_PAYLOAD) {
+        payload--;
+    }
+    return (uint16_t)payload;
 }
 
 static ssize_t slipstream_server_encoded_prefix_len(const char* qname) {
@@ -326,6 +348,11 @@ ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     const dns_question_t *question = &query->questions[0];
     if (question->type != RR_TXT) {
         slot->error = RCODE_NAME_ERROR;
+        return 0;
+    }
+    slot->response_payload_limit = slipstream_server_response_payload_limit(question->name);
+    if (slot->response_payload_limit == 0) {
+        slot->error = RCODE_SERVER_FAILURE;
         return 0;
     }
 
@@ -974,7 +1001,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     uint64_t current_time = 0;
     slipstream_server_ctx_t default_context = {0};
     server_stream_logs_enabled = getenv("SLIPSTREAM_SERVER_STREAM_LOGS") != NULL;
-    server_packed_queries_enabled = getenv("SLIPSTREAM_PACKED_QUERIES") != NULL;
+    server_packed_queries_enabled = getenv("SLIPSTREAM_DISABLE_PACKED_QUERIES") == NULL;
     const uint32_t max_connections = slipstream_server_max_connections();
     if (mtu > SLIPSTREAM_SERVER_MTU_MAX) {
         fprintf(stderr, "Server MTU %d is too large for DNS TXT responses; using %d\n", mtu, SLIPSTREAM_SERVER_MTU_MAX);

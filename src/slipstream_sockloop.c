@@ -78,6 +78,7 @@ static void slipstream_reset_slot(slot_t* slot) {
     slot->local_addr.ss_family = 0;
     slot->cnx = NULL;
     slot->path_id = -1;
+    slot->response_payload_limit = 0;
 }
 
 int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_socket_ctx_t* s_ctx) {
@@ -98,7 +99,7 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
         send_msg_ptr = &send_msg_size;
     }
     if (send_buffer_size == 0) {
-        send_buffer_size = 0xffff;
+        send_buffer_size = PICOQUIC_MAX_PACKET_SIZE;
     }
 
     size_t buffer_size;
@@ -225,8 +226,13 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                 picoquic_connection_id_t log_cid;
                 int ret;
                 if (!param->is_client && slot->cnx) {
+                    size_t response_buffer_size = send_buffer_size;
+                    if (slot->response_payload_limit != 0 &&
+                        slot->response_payload_limit < response_buffer_size) {
+                        response_buffer_size = slot->response_payload_limit;
+                    }
                     ret = picoquic_prepare_packet_ex(slot->cnx, slot->path_id, loop_time,
-                        send_buffer, send_buffer_size, &send_length,
+                        send_buffer, response_buffer_size, &send_length,
                         &peer_addr, &local_addr, &if_index, send_msg_ptr);
                 }
                 else if (param->is_client) {

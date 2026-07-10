@@ -25,7 +25,6 @@
 #include "picoquic_config.h"
 #include "slipstream.h"
 #include "slipstream_inline_dots.h"
-#include "slipstream_slot.h"
 #include "slipstream_utils.h"
 #include "SPCDNS/src/dns.h"
 #include "SPCDNS/src/mappings.h"
@@ -409,23 +408,18 @@ ssize_t client_encode_segment(dns_packet_t* packet, size_t* packet_len, const un
 }
 
 ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, size_t* segment_len, struct sockaddr_storage* peer_addr, struct sockaddr_storage* local_addr) {
-    *dest_buf = NULL;
-    slot_t* slot = slot_p;
-    slot->output_is_heap = false;
-
     // optimize path for single segment
     if (src_buf_len <= *segment_len) {
 #ifdef NOENCODE
-        if (src_buf_len > sizeof(slot->io_buffer)) {
+        if (src_buf_len > PICOQUIC_MAX_PACKET_SIZE) {
             return -1;
         }
-        memcpy(slot->io_buffer, src_buf, src_buf_len);
-        *dest_buf = slot->io_buffer;
+        memcpy(*dest_buf, src_buf, src_buf_len);
 
         return src_buf_len;
 #endif
         size_t packet_len = MAX_DNS_QUERY_SIZE;
-        unsigned char* packet = slot->io_buffer;
+        unsigned char* packet = *dest_buf;
         const ssize_t ret = client_encode_segment((dns_packet_t*) packet, &packet_len, src_buf, src_buf_len);
         if (ret < 0) {
             return -1;
@@ -446,7 +440,6 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     if (packets == NULL) {
         return -1;
     }
-    slot->output_is_heap = true;
     unsigned char* current_packet = packets;
 
     const unsigned char* segment = src_buf;
@@ -457,7 +450,6 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
         const ssize_t ret = client_encode_segment((dns_packet_t*) current_packet, &packet_len, segment, current_segment_len);
         if (ret < 0) {
             free(packets);
-            slot->output_is_heap = false;
             return -1;
         }
 
@@ -467,7 +459,6 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
             if (packet_len > first_packet_len) {
                 DBG_PRINTF("current encoded segment length %d > %d than first segment\n", packet_len, first_packet_len);
                 free(packets);
-                slot->output_is_heap = false;
                 return -1;
             }
         }
@@ -483,15 +474,11 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
 }
 
 ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, struct sockaddr_storage* peer_addr, struct sockaddr_storage* local_addr) {
-    *dest_buf = NULL;
-    slot_t* slot = slot_p;
-
 #ifdef NODECODE
-    if (src_buf_len > sizeof(slot->io_buffer)) {
+    if (src_buf_len > PICOQUIC_MAX_PACKET_SIZE) {
         return 0;
     }
-    memcpy(slot->io_buffer, src_buf, src_buf_len);
-    *dest_buf = slot->io_buffer;
+    memcpy(*dest_buf, src_buf, src_buf_len);
 
     return src_buf_len;
 #endif
@@ -532,11 +519,10 @@ ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
         return 0;
     }
 
-    if (answer_txt->len > sizeof(slot->io_buffer)) {
+    if (answer_txt->len > PICOQUIC_MAX_PACKET_SIZE) {
         return 0;
     }
-    memcpy(slot->io_buffer, answer_txt->text, answer_txt->len);
-    *dest_buf = slot->io_buffer;
+    memcpy(*dest_buf, answer_txt->text, answer_txt->len);
 
     return answer_txt->len;
 }
@@ -1922,7 +1908,8 @@ static void slipstream_client_arm_poller(picoquic_cnx_t* cnx,
 
     slipstream_client_stream_retain(stream_ctx);
     pthread_t thread;
-    if (pthread_create(&thread, NULL, slipstream_client_poller, args) != 0) {
+    if (slipstream_create_detached_thread(&thread, slipstream_client_poller, args,
+                                          SLIPSTREAM_THREAD_STACK_SMALL) != 0) {
         perror("pthread_create() failed for client poller");
         slipstream_client_stream_release(stream_ctx);
         __sync_lock_release(&stream_ctx->poller_active);
@@ -1935,7 +1922,6 @@ static void slipstream_client_arm_poller(picoquic_cnx_t* cnx,
 #else
     pthread_setname_np(thread, "slipstream_client_poller");
 #endif
-    pthread_detach(thread);
 }
 
 static void* slipstream_client_poller(void* arg) {
@@ -2374,7 +2360,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     /* Create config */
     picoquic_quic_config_t config;
     picoquic_config_init(&config);
-    config.nb_connections = 8;
+    config.nb_connections = 1;
     // config.log_file = "-";
 #ifdef BUILD_LOGLIB
     config.qlog_dir = SLIPSTREAM_QLOG_DIR;
@@ -2548,7 +2534,8 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     args->thread_ctx = &thread_ctx;
 
     pthread_t thread;
-    if (pthread_create(&thread, NULL, slipstream_client_accepter, args) != 0) {
+    if (slipstream_create_detached_thread(&thread, slipstream_client_accepter, args,
+                                          SLIPSTREAM_THREAD_STACK_SMALL) != 0) {
         perror("pthread_create() failed for thread");
         free(args);
     }

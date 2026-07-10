@@ -25,8 +25,7 @@ deps_ready() {
         [ -f subprojects/picoquic/picotls/CMakeLists.txt ] &&
         [ -f subprojects/picoquic/picotls/deps/picotest/picotest.c ] &&
         [ -f extern/SPCDNS/src/dns.h ] &&
-        [ -f extern/lua-resty-base-encoding/base32.c ] &&
-        [ -f extern/quick_arg_parser/quick_arg_parser.hpp ]
+        [ -f extern/lua-resty-base-encoding/base32.c ]
 }
 
 echo "=== Checking subprojects ==="
@@ -42,7 +41,6 @@ fi
 [ -f subprojects/picoquic/picotls/deps/picotest/picotest.c ] || die "subprojects/picoquic/picotls/deps/picotest is missing or incomplete"
 [ -f extern/SPCDNS/src/dns.h ] || die "extern/SPCDNS is missing or incomplete"
 [ -f extern/lua-resty-base-encoding/base32.c ] || die "extern/lua-resty-base-encoding is missing or incomplete"
-[ -f extern/quick_arg_parser/quick_arg_parser.hpp ] || die "extern/quick_arg_parser is missing or incomplete"
 
 find_static_openssl_prefix() {
     local prefix libdir

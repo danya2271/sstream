@@ -26,6 +26,10 @@ $ slipstream-server
   --domain=test.com
 ```
 
+The server reserves connection-table capacity for 1,024 tunnel clients by
+default. Deployments that need a different limit can set
+`SLIPSTREAM_MAX_CONNECTIONS` to a value from 1 through 65,535.
+
 #### Client
 
 The client is placed inside the restricted network.

@@ -4,17 +4,15 @@
 #include "SPCDNS/src/dns.h"
 #include "picoquic.h"
 
+#define SLIPSTREAM_DNS_QUERY_DECODE_BUFFER_SIZE 1024
+
 typedef struct st_slot_t {
-    dns_decoded_t dns_decoded[DNS_DECODEBUF_4K];
-    /* Reused by decode and by the common single-packet encode path. */
-    uint8_t io_buffer[PICOQUIC_MAX_PACKET_SIZE];
-    dns_rcode_t error;
+    dns_decoded_t dns_decoded[SLIPSTREAM_DNS_QUERY_DECODE_BUFFER_SIZE / sizeof(dns_decoded_t)];
     struct sockaddr_storage peer_addr;
     struct sockaddr_storage local_addr;
     picoquic_cnx_t* cnx;
+    dns_rcode_t error;
     int path_id;
-    bool is_poll_packet;
-    bool output_is_heap;
 } slot_t;
 
 #endif // SLIPSTREAM_SLOT

@@ -1,27 +1,32 @@
 #include "slipstream_utils.h"
 
-#include <picoquic_internal.h>
-#include <stdio.h>
-#include <stdlib.h>
+#include <stdbool.h>
 #include <string.h>
 
-#include "picoquic_utils.h"
-
-
-char* picoquic_connection_id_to_string(const picoquic_connection_id_t* cid) {
-    // Each byte needs 2 hex characters + null terminator
-    char* str = malloc((cid->id_len * 2 + 1) * sizeof(char));
-    if (str == NULL) {
-        return NULL;
+int slipstream_create_detached_thread(pthread_t* thread,
+                                      void* (*start_routine)(void*),
+                                      void* arg, size_t stack_size) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        int ret = pthread_create(thread, NULL, start_routine, arg);
+        if (ret == 0) {
+            (void)pthread_detach(*thread);
+        }
+        return ret;
     }
 
-    // Convert each byte to hex
-    for (int i = 0; i < cid->id_len; i++) {
-        sprintf(&str[i * 2], "%02x", cid->id[i]);
+    bool detached_in_attr = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0;
+    if (stack_size >= PTHREAD_STACK_MIN) {
+        /* Unsupported sizes fall back to the platform default. */
+        (void)pthread_attr_setstacksize(&attr, stack_size);
     }
-    str[cid->id_len * 2] = '\0';
 
-    return str;
+    int ret = pthread_create(thread, &attr, start_routine, arg);
+    pthread_attr_destroy(&attr);
+    if (ret == 0 && !detached_in_attr) {
+        (void)pthread_detach(*thread);
+    }
+    return ret;
 }
 
 // Function to create a dummy sockaddr_storage with hardcoded IPv4 and port
@@ -44,24 +49,4 @@ void sockaddr_dummy(struct sockaddr_storage *addr_storage) {
 #ifdef __APPLE__ // For BSD systems, set sin_len
     addr4->sin_len = sizeof(struct sockaddr_in);
 #endif
-}
-
-void print_sockaddr_ip_and_port(struct sockaddr_storage *addr_storage) {
-    char ip_str[INET6_ADDRSTRLEN];
-    int port;
-
-    if (addr_storage->ss_family == AF_INET) {
-        struct sockaddr_in *addr4 = (struct sockaddr_in *)addr_storage;
-        inet_ntop(AF_INET, &addr4->sin_addr, ip_str, INET6_ADDRSTRLEN);
-        port = ntohs(addr4->sin_port);
-    } else if (addr_storage->ss_family == AF_INET6) {
-        struct sockaddr_in6 *addr6 = (struct sockaddr_in6 *)addr_storage;
-        inet_ntop(AF_INET6, &addr6->sin6_addr, ip_str, INET6_ADDRSTRLEN);
-        port = ntohs(addr6->sin6_port);
-    } else {
-        DBG_PRINTF("Unknown address family", NULL);
-        return;
-    }
-
-    DBG_PRINTF("%s:%d", ip_str, port);
 }

@@ -16,26 +16,17 @@ size_t slipstream_inline_dotify_label_max(char * __restrict__ buf, size_t buflen
         return (size_t)-1;              // Err -> .h? Meh.
     }
 
-    buf[new_len] = '\0';                // Amen.
+    buf[new_len] = '\0';
 
-    char *src = buf + len - 1;          // Points to last char of original string
-    char *dst = buf + new_len - 1;      // Points to where last char will end up
-
-    // Anchor the next dot securely based on expected dot count
-    size_t next_dot = dots * label_max;
-
-    size_t current_pos = len;
-
-    // Move characters right-to-left, inserting dots
-    while (current_pos > 0) {
-        if (current_pos == next_dot && next_dot != 0) {
-            *dst-- = '.';               // Dot. Because rules are rules, even for dots.
-            next_dot -= label_max;
-            current_pos--;              // Account for the char space the dot took.
-            continue;                   // Skip the copy for this iteration, already placed dot.
-        }
-        *dst-- = *src--;
-        current_pos--;
+    /* Moving backwards keeps unread input intact. Each source byte shifts by
+     * the number of complete labels before it. */
+    for (size_t i = len; i > 0; i--) {
+        const size_t src = i - 1;
+        const size_t dst = src + src / label_max;
+        buf[dst] = buf[src];
+    }
+    for (size_t i = 1; i <= dots; i++) {
+        buf[i * (label_max + 1) - 1] = '.';
     }
 
     return new_len;
@@ -56,5 +47,5 @@ size_t slipstream_inline_undotify(char * __restrict__ buf, size_t len) {
     }
 
     *writer = '\0';                     // Rewind the tape. The future is clean.
-    return writer - buf;
+    return (size_t)(writer - buf);
 }

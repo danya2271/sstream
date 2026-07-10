@@ -42,11 +42,11 @@ endif
 src = 'src'
 extern = 'extern'
 lua_resty = extern / 'lua-resty-base-encoding'
-quick_args = extern / 'quick_arg_parser'
 spcdns = extern / 'SPCDNS' / src
 
 # Sources common to both client and server
 common_sources = files(
+  src / 'slipstream_cli.c',
   src / 'slipstream_sockloop.c',
   src / 'slipstream_utils.c',
   src / 'slipstream_inline_dots.c',
@@ -58,7 +58,7 @@ common_sources = files(
 )
 
 # Various directories with headers for the sources
-include_dirs = include_directories('include', extern, quick_args, spcdns, lua_resty)
+include_dirs = include_directories('include', extern, spcdns, lua_resty)
 
 # Default linker arguments
 link_args = ['-Wl,-s', '-Wl,--icf=all', '-Wl,--hash-style=gnu', '-Wl,--gc-sections']
@@ -68,7 +68,6 @@ is_static = get_option('default_library') == 'static'
 if is_static and host_machine.system() != 'darwin'
   link_args += [
     '-static-libgcc',
-    '-static-libstdc++',
   ]
 endif
 
@@ -146,6 +145,7 @@ picoquic_proj = cmake.subproject(
 # Dependencies used by both executables
 slipstream_cli_deps = [
   dependency('threads'), # for picoquic
+  meson.get_compiler('c').find_library('m', required: false),
   picoquic_proj.dependency('picoquic-core'),
 ]
 # Link optional picoquic logging
@@ -156,14 +156,14 @@ endif
 # Sources only used by client
 client_sources = files(
   src / 'slipstream_client.c',
-  src / 'slipstream_client_cli.cpp',
+  src / 'slipstream_client_cli.c',
 )
 
 # Sources only used by server
 server_sources = files(
   src / 'slipstream_server.c',
   src / 'slipstream_server_cc.c',
-  src / 'slipstream_server_cli.cpp',
+  src / 'slipstream_server_cli.c',
 )
 
 # The final client executable

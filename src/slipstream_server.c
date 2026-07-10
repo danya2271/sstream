@@ -52,6 +52,9 @@ bool server_domain_wildcard = false;
 static bool server_stream_logs_enabled = false;
 static bool server_packed_queries_enabled = false;
 
+#define SLIPSTREAM_SERVER_CONNECTIONS_DEFAULT 1024u
+#define SLIPSTREAM_SERVER_CONNECTIONS_MAX 65535u
+
 #define SERVER_STREAM_LOG(...) \
     do { \
         if (server_stream_logs_enabled) { \
@@ -96,6 +99,25 @@ static const char* slipstream_server_event_name(picoquic_call_back_event_t event
     default:
         return "connection event";
     }
+}
+
+static uint32_t slipstream_server_max_connections(void) {
+    const char* value = getenv("SLIPSTREAM_MAX_CONNECTIONS");
+    if (value == NULL || value[0] == '\0') {
+        return SLIPSTREAM_SERVER_CONNECTIONS_DEFAULT;
+    }
+
+    char* end = NULL;
+    errno = 0;
+    const unsigned long parsed = strtoul(value, &end, 10);
+    if (errno != 0 || *end != '\0' || parsed == 0 ||
+        parsed > SLIPSTREAM_SERVER_CONNECTIONS_MAX) {
+        fprintf(stderr,
+                "Invalid SLIPSTREAM_MAX_CONNECTIONS=%s; using %u\n",
+                value, SLIPSTREAM_SERVER_CONNECTIONS_DEFAULT);
+        return SLIPSTREAM_SERVER_CONNECTIONS_DEFAULT;
+    }
+    return (uint32_t)parsed;
 }
 
 /* --- FIXED: Added ref_count to manage memory safety across threads --- */
@@ -161,17 +183,14 @@ static void slipstream_server_log_stream_summary(slipstream_server_stream_ctx_t*
 }
 
 ssize_t server_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, size_t* segment_len, struct sockaddr_storage* peer_addr, struct sockaddr_storage* local_addr) {
-    *dest_buf = NULL;
     assert(segment_len == NULL || *segment_len == 0 || *segment_len == src_buf_len);
     slot_t* slot = (slot_t*) slot_p;
-    slot->output_is_heap = false;
 
 #ifdef NOENCODE
-    if (src_buf_len > sizeof(slot->io_buffer)) {
+    if (src_buf_len > PICOQUIC_MAX_PACKET_SIZE) {
         return -1;
     }
-    memcpy(slot->io_buffer, src_buf, src_buf_len);
-    *dest_buf = slot->io_buffer;
+    memcpy(*dest_buf, src_buf, src_buf_len);
     memcpy(peer_addr, &slot->peer_addr, sizeof(struct sockaddr_storage));
     memcpy(local_addr, &slot->local_addr, sizeof(struct sockaddr_storage));
     return src_buf_len;
@@ -217,7 +236,7 @@ ssize_t server_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     response.arcount = 1;
     response.additional = &edns;
 
-    dns_packet_t* packet = (dns_packet_t*)slot->io_buffer;
+    dns_packet_t* packet = (dns_packet_t*)*dest_buf;
     size_t packet_len = MAX_UDP_PACKET_SIZE;
     dns_rcode_t rc = dns_encode(packet, &packet_len, &response);
     if (rc != RCODE_OKAY) {
@@ -267,7 +286,6 @@ static ssize_t slipstream_server_encoded_prefix_len(const char* qname) {
 }
 
 ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, struct sockaddr_storage *peer_addr, struct sockaddr_storage *local_addr) {
-    *dest_buf = NULL;
     slot_t* slot = slot_p;
 
     memcpy(&slot->peer_addr, peer_addr, sizeof(struct sockaddr_storage));
@@ -275,16 +293,15 @@ ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     memcpy(&slot->local_addr, local_addr, sizeof(struct sockaddr_storage));
 
 #ifdef NODECODE
-    if (src_buf_len > sizeof(slot->io_buffer)) {
+    if (src_buf_len > PICOQUIC_MAX_PACKET_SIZE) {
         slot->error = RCODE_FORMAT_ERROR;
         return 0;
     }
-    memcpy(slot->io_buffer, src_buf, src_buf_len);
-    *dest_buf = slot->io_buffer;
+    memcpy(*dest_buf, src_buf, src_buf_len);
     return src_buf_len;
 #endif
 
-    size_t packet_len = DNS_DECODEBUF_4K * sizeof(dns_decoded_t);
+    size_t packet_len = sizeof(slot->dns_decoded);
     dns_decoded_t* packet = slot->dns_decoded;
     const dns_rcode_t rc = dns_decode(packet, &packet_len, (const dns_packet_t*) src_buf, src_buf_len);
     if (rc != RCODE_OKAY) {
@@ -323,14 +340,13 @@ ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     data_buf[data_len] = '\0';
     const size_t encoded_len = slipstream_inline_undotify(data_buf, data_len);
 
-    const size_t decoded_len = b32_decode((char*)slot->io_buffer, data_buf, encoded_len, false);
+    const size_t decoded_len = b32_decode((char*)*dest_buf, data_buf, encoded_len, false);
     if (decoded_len == (size_t) -1) {
         DBG_PRINTF("error decoding base32: %lu", decoded_len);
         slot->error = RCODE_SERVER_FAILURE;
         return 0;
     }
 
-    *dest_buf = slot->io_buffer;
     return decoded_len;
 }
 
@@ -547,14 +563,14 @@ static void slipstream_server_arm_poller(picoquic_cnx_t* cnx,
 
     slipstream_stream_retain(stream_ctx);
     pthread_t thread;
-    if (pthread_create(&thread, NULL, slipstream_server_poller, args) != 0) {
+    if (slipstream_create_detached_thread(&thread, slipstream_server_poller, args,
+                                          SLIPSTREAM_THREAD_STACK_SMALL) != 0) {
         free(args);
         slipstream_stream_release(stream_ctx);
         __sync_lock_release(&stream_ctx->poller_active);
         return;
     }
 
-    pthread_detach(thread);
 }
 
 static void* slipstream_server_poller(void* arg) {
@@ -808,15 +824,14 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
             slipstream_stream_retain(stream_ctx);
 
             pthread_t thread;
-            if (pthread_create(&thread, NULL, slipstream_io_copy, args) != 0) {
+            if (slipstream_create_detached_thread(&thread, slipstream_io_copy, args,
+                                                  SLIPSTREAM_THREAD_STACK_IO) != 0) {
                 perror("pthread_create() failed for thread1");
                 free(args);
                 slipstream_stream_release(stream_ctx);
                 slipstream_server_free_stream_context(server_ctx, stream_ctx, "worker creation failure");
                 (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
                 return 0;
-            } else {
-                pthread_detach(thread);
             }
         }
 
@@ -960,6 +975,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     slipstream_server_ctx_t default_context = {0};
     server_stream_logs_enabled = getenv("SLIPSTREAM_SERVER_STREAM_LOGS") != NULL;
     server_packed_queries_enabled = getenv("SLIPSTREAM_PACKED_QUERIES") != NULL;
+    const uint32_t max_connections = slipstream_server_max_connections();
     if (mtu > SLIPSTREAM_SERVER_MTU_MAX) {
         fprintf(stderr, "Server MTU %d is too large for DNS TXT responses; using %d\n", mtu, SLIPSTREAM_SERVER_MTU_MAX);
         mtu = SLIPSTREAM_SERVER_MTU_MAX;
@@ -982,16 +998,16 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
 
     char upstream_text[NI_MAXHOST + NI_MAXSERV + 8];
     fprintf(stderr,
-            "Server starting: listen=%s:%d domain=%s%s target=%s mtu-initial=%d mtu-max=%d cid-len=%d pmtud=required packed-queries=%s cert=%s key=%s\n",
+            "Server starting: listen=%s:%d domain=%s%s target=%s mtu-initial=%d mtu-max=%d connections=%u cid-len=%d pmtud=required packed-queries=%s cert=%s key=%s\n",
             listen_ipv6 ? "[::]" : "0.0.0.0", server_port, domain_name,
             server_domain_wildcard ? " (wildcard one-label subdomains)" : "",
             slipstream_format_sockaddr(target_address, upstream_text, sizeof(upstream_text)),
-            initial_mtu, mtu, SLIPSTREAM_CONNECTION_ID_LEN,
+            initial_mtu, mtu, max_connections, SLIPSTREAM_CONNECTION_ID_LEN,
             server_packed_queries_enabled ? "on" : "off", server_cert, server_key);
 
     picoquic_quic_config_t config;
     picoquic_config_init(&config);
-    config.nb_connections = 65535;
+    config.nb_connections = max_connections;
     config.server_cert_file = server_cert;
     config.server_key_file = server_key;
 #ifdef BUILD_LOGLIB

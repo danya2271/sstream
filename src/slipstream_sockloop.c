@@ -70,6 +70,18 @@ static int slipstream_is_transient_send_error(int sock_err) {
     }
 }
 
+static void slipstream_reset_slot(slot_t* slot) {
+    /* dns_decode() initializes every object it exposes. Avoid clearing its
+     * 4 KiB arena on every packet; only reset state consumed by this loop. */
+    slot->error = RCODE_OKAY;
+    memset(&slot->peer_addr, 0, sizeof(slot->peer_addr));
+    memset(&slot->local_addr, 0, sizeof(slot->local_addr));
+    slot->cnx = NULL;
+    slot->path_id = -1;
+    slot->is_poll_packet = false;
+    slot->output_is_heap = false;
+}
+
 int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_socket_ctx_t* s_ctx) {
     picoquic_quic_t* quic = thread_ctx->quic;
     picoquic_packet_loop_param_t* param = thread_ctx->param;
@@ -151,8 +163,7 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
 
             slot_t* slot = &slots[nb_slots_written];
             assert(slot != NULL);
-            memset(slot, 0, sizeof(slot_t));
-            slot->path_id = -1;
+            slipstream_reset_slot(slot);
             nb_slots_written++;
 
             unsigned char* decoded = NULL;
@@ -171,15 +182,11 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                 continue;
             }
 
-            memcpy(buffer, decoded, bytes_recv);
-            free(decoded);
-
             /* Submit the packet to the server */
-            uint8_t* received_buffer = buffer;
             uint64_t current_time = picoquic_current_time();
             picoquic_cnx_t* last_cnx = NULL;
             int last_path_id = -1;
-            int ret = picoquic_incoming_packet_ex(quic, received_buffer,
+            int ret = picoquic_incoming_packet_ex(quic, decoded,
                 (size_t)bytes_recv, (struct sockaddr*)&peer_addr,
                 (struct sockaddr*)&local_addr, if_index_to, received_ecn,
                 &last_cnx, &last_path_id, current_time);
@@ -263,7 +270,9 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
             bytes_sent = picoquic_sendmsg(send_socket,
                 (struct sockaddr*)&peer_addr, (struct sockaddr*)&local_addr, param->dest_if,
                 (const char*)encoded, (int)encoded_len, (int)send_msg_size, &sock_err);
-            free(encoded);
+            if (slot->output_is_heap) {
+                free(encoded);
+            }
             if (bytes_sent == 0) {
                 DBG_PRINTF("BYTES_SENT == 0 %d\n", bytes_sent);
                 continue;
@@ -337,7 +346,9 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
             bytes_sent = picoquic_sendmsg(send_socket,
                 (struct sockaddr*)&peer_addr, (struct sockaddr*)&local_addr, if_index,
                 (const char*)encoded, (int)encoded_len, (int)send_msg_size, &sock_err);
-            free(encoded);
+            if (slot->output_is_heap) {
+                free(encoded);
+            }
             if (bytes_sent == 0) {
                 DBG_PRINTF("BYTES_SENT == 0 %d\n", bytes_sent);
                 continue;

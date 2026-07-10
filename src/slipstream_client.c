@@ -25,6 +25,7 @@
 #include "picoquic_config.h"
 #include "slipstream.h"
 #include "slipstream_inline_dots.h"
+#include "slipstream_slot.h"
 #include "slipstream_utils.h"
 #include "SPCDNS/src/dns.h"
 #include "SPCDNS/src/mappings.h"
@@ -409,23 +410,24 @@ ssize_t client_encode_segment(dns_packet_t* packet, size_t* packet_len, const un
 
 ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, size_t* segment_len, struct sockaddr_storage* peer_addr, struct sockaddr_storage* local_addr) {
     *dest_buf = NULL;
+    slot_t* slot = slot_p;
+    slot->output_is_heap = false;
 
     // optimize path for single segment
     if (src_buf_len <= *segment_len) {
 #ifdef NOENCODE
-        *dest_buf = malloc(src_buf_len);
-        memcpy((void*)*dest_buf, src_buf, src_buf_len);
+        if (src_buf_len > sizeof(slot->io_buffer)) {
+            return -1;
+        }
+        memcpy(slot->io_buffer, src_buf, src_buf_len);
+        *dest_buf = slot->io_buffer;
 
         return src_buf_len;
 #endif
         size_t packet_len = MAX_DNS_QUERY_SIZE;
-        unsigned char* packet = malloc(packet_len);
-        if (packet == NULL) {
-            return -1;
-        }
+        unsigned char* packet = slot->io_buffer;
         const ssize_t ret = client_encode_segment((dns_packet_t*) packet, &packet_len, src_buf, src_buf_len);
         if (ret < 0) {
-            free(packet);
             return -1;
         }
 
@@ -444,6 +446,7 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     if (packets == NULL) {
         return -1;
     }
+    slot->output_is_heap = true;
     unsigned char* current_packet = packets;
 
     const unsigned char* segment = src_buf;
@@ -454,6 +457,7 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
         const ssize_t ret = client_encode_segment((dns_packet_t*) current_packet, &packet_len, segment, current_segment_len);
         if (ret < 0) {
             free(packets);
+            slot->output_is_heap = false;
             return -1;
         }
 
@@ -463,6 +467,7 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
             if (packet_len > first_packet_len) {
                 DBG_PRINTF("current encoded segment length %d > %d than first segment\n", packet_len, first_packet_len);
                 free(packets);
+                slot->output_is_heap = false;
                 return -1;
             }
         }
@@ -479,16 +484,20 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
 
 ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, struct sockaddr_storage* peer_addr, struct sockaddr_storage* local_addr) {
     *dest_buf = NULL;
+    slot_t* slot = slot_p;
 
 #ifdef NODECODE
-    *dest_buf = malloc(src_buf_len);
-    memcpy((void*)*dest_buf, src_buf, src_buf_len);
+    if (src_buf_len > sizeof(slot->io_buffer)) {
+        return 0;
+    }
+    memcpy(slot->io_buffer, src_buf, src_buf_len);
+    *dest_buf = slot->io_buffer;
 
     return src_buf_len;
 #endif
 
     size_t bufsize = DNS_DECODEBUF_4K * sizeof(dns_decoded_t);
-    dns_decoded_t decoded[DNS_DECODEBUF_4K] = {0};
+    dns_decoded_t decoded[DNS_DECODEBUF_4K];
     const dns_rcode_t rc = dns_decode(decoded, &bufsize, (const dns_packet_t*) src_buf, src_buf_len);
     if (rc != RCODE_OKAY) {
         DBG_PRINTF("dns_decode() = (%d) %s", rc, dns_rcode_text(rc));
@@ -523,8 +532,11 @@ ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
         return 0;
     }
 
-    *dest_buf = malloc(answer_txt->len);
-    memcpy((void*)*dest_buf, answer_txt->text, answer_txt->len);
+    if (answer_txt->len > sizeof(slot->io_buffer)) {
+        return 0;
+    }
+    memcpy(slot->io_buffer, answer_txt->text, answer_txt->len);
+    *dest_buf = slot->io_buffer;
 
     return answer_txt->len;
 }

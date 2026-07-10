@@ -154,9 +154,10 @@ android_api_level = ${API_LEVEL}
 cmake_toolchain_file = '${WRAPPER_FILE}'
 
 [built-in options]
-# Option 1: Aggressive speed optimization (may slightly increase size)
-c_args = ['-Oz', '-flto', '-march=armv8-a+crypto']
-cpp_args = ['-Oz', '-flto', '-march=armv8-a+crypto']
+# Favor runtime speed while retaining the conservative, widely supported
+# armv8-a+crypto target used by existing deployments.
+c_args = ['-O2', '-flto', '-march=armv8-a+crypto']
+cpp_args = ['-O2', '-flto', '-march=armv8-a+crypto']
 
 # Linker flags to strip symbols and garbage collect unused code sections
 c_link_args = ['-flto', '-Wl,-s', '-Wl,--gc-sections']

@@ -164,10 +164,14 @@ ssize_t server_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     *dest_buf = NULL;
     assert(segment_len == NULL || *segment_len == 0 || *segment_len == src_buf_len);
     slot_t* slot = (slot_t*) slot_p;
+    slot->output_is_heap = false;
 
 #ifdef NOENCODE
-    *dest_buf = malloc(src_buf_len);
-    memcpy((void*)*dest_buf, src_buf, src_buf_len);
+    if (src_buf_len > sizeof(slot->io_buffer)) {
+        return -1;
+    }
+    memcpy(slot->io_buffer, src_buf, src_buf_len);
+    *dest_buf = slot->io_buffer;
     memcpy(peer_addr, &slot->peer_addr, sizeof(struct sockaddr_storage));
     memcpy(local_addr, &slot->local_addr, sizeof(struct sockaddr_storage));
     return src_buf_len;
@@ -213,11 +217,10 @@ ssize_t server_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     response.arcount = 1;
     response.additional = &edns;
 
-    dns_packet_t* packet = malloc(MAX_UDP_PACKET_SIZE);
+    dns_packet_t* packet = (dns_packet_t*)slot->io_buffer;
     size_t packet_len = MAX_UDP_PACKET_SIZE;
     dns_rcode_t rc = dns_encode(packet, &packet_len, &response);
     if (rc != RCODE_OKAY) {
-        free(packet);
         DBG_PRINTF("dns_encode() = (%d) %s", rc, dns_rcode_text(rc));
         return -1;
     }
@@ -272,8 +275,12 @@ ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     memcpy(&slot->local_addr, local_addr, sizeof(struct sockaddr_storage));
 
 #ifdef NODECODE
-    *dest_buf = malloc(src_buf_len);
-    memcpy((void*)*dest_buf, src_buf, src_buf_len);
+    if (src_buf_len > sizeof(slot->io_buffer)) {
+        slot->error = RCODE_FORMAT_ERROR;
+        return 0;
+    }
+    memcpy(slot->io_buffer, src_buf, src_buf_len);
+    *dest_buf = slot->io_buffer;
     return src_buf_len;
 #endif
 
@@ -316,16 +323,14 @@ ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     data_buf[data_len] = '\0';
     const size_t encoded_len = slipstream_inline_undotify(data_buf, data_len);
 
-    char* decoded_buf = malloc(encoded_len);
-    const size_t decoded_len = b32_decode(decoded_buf, data_buf, encoded_len, false);
+    const size_t decoded_len = b32_decode((char*)slot->io_buffer, data_buf, encoded_len, false);
     if (decoded_len == (size_t) -1) {
-        free(decoded_buf);
         DBG_PRINTF("error decoding base32: %lu", decoded_len);
         slot->error = RCODE_SERVER_FAILURE;
         return 0;
     }
 
-    *dest_buf = decoded_buf;
+    *dest_buf = slot->io_buffer;
     return decoded_len;
 }
 

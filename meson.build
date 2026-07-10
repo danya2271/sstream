@@ -6,7 +6,7 @@ project(
   license: 'Apache-2.0',
   meson_version: '>=1.0.0',
   default_options: [
-    'optimization=s',
+    'optimization=2',
     'debug=false',
     'b_ndebug=true',
     'cpp_rtti=false',
@@ -81,7 +81,7 @@ picoquic_opts = cmake.subproject_options()
 
 # Add necessary CMake defines
 picotls_source_dir = meson.project_source_root() / 'subprojects' / 'picoquic' / 'picotls'
-picoquic_release_c_flags = '-Os -ffunction-sections -fdata-sections -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fmerge-all-constants'
+picoquic_release_c_flags = '-O2 -ffunction-sections -fdata-sections -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fmerge-all-constants'
 picoquic_cmake_defines = [
   {'CMAKE_INTERPROCEDURAL_OPTIMIZATION': 'ON'},
   {'PICOQUIC_FETCH_PTLS': 'ON'},

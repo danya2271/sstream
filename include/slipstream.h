@@ -22,13 +22,20 @@ extern "C" {
 #define SLIPSTREAM_CLIENT_RESPONSE_MTU_MAX SLIPSTREAM_SERVER_MTU_MAX
 #include <stdbool.h>
 
+typedef enum {
+    SLIPSTREAM_POWER_LOW_LATENCY = 0,
+    SLIPSTREAM_POWER_BALANCED = 1,
+    SLIPSTREAM_POWER_BATTERY_SAVING = 2,
+} slipstream_power_profile_t;
+
 typedef struct st_address_t {
     struct sockaddr_storage server_address;
     bool added;
 } address_t;
 
 int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addresses, size_t server_address_count, const char* domain_name,
-                               const char* cc_algo_id, bool gso, size_t keep_alive_interval);
+                               const char* cc_algo_id, bool gso, size_t keep_alive_interval,
+                               slipstream_power_profile_t power_profile, bool metrics_enabled);
 
 int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const char* pem_cert, const char* pem_key,
                                struct sockaddr_storage* target_address, const char* domain_name);

@@ -18,7 +18,9 @@ static void client_usage(const char* program) {
            "  -c, --congestion-control NAME    bbr or dcubic (default: dcubic)\n"
            "  -g, --gso[=BOOL]                 Enable GSO (default: false)\n"
            "  -d, --domain DOMAIN              Tunnel domain (required)\n"
-           "  -t, --keep-alive-interval N      Keep-alive interval (default: 400; 0 disables)\n"
+           "  -t, --keep-alive-interval N      Keep-alive interval in ms (profile default; 0 disables)\n"
+           "  -p, --power-profile NAME         low-latency, balanced, or battery-saving\n"
+           "      --metrics                    Print opt-in energy counters on exit\n"
            "  -h, --help                       Show this help\n"
            "  -v, --version                    Show version\n", program);
 }
@@ -38,7 +40,10 @@ static const char* required_value(int argc, char** argv, int* index,
 
 int main(int argc, char** argv) {
     int listen_port = 5201;
-    int keep_alive_interval = 400;
+    int keep_alive_interval = 0;
+    bool keep_alive_explicit = false;
+    bool metrics_enabled = false;
+    slipstream_power_profile_t power_profile = SLIPSTREAM_POWER_BALANCED;
     const char* congestion_control = "dcubic";
     const char* domain = NULL;
     bool gso = false;
@@ -95,6 +100,26 @@ int main(int argc, char** argv) {
                 free(resolvers);
                 return 1;
             }
+            keep_alive_explicit = true;
+        } else if (slipstream_cli_match_option(argv[i], "power-profile", 'p', &value)) {
+            value = required_value(argc, argv, &i, value, argv[i]);
+            if (value == NULL) {
+                free(resolvers);
+                return 1;
+            }
+            if (strcmp(value, "low-latency") == 0) {
+                power_profile = SLIPSTREAM_POWER_LOW_LATENCY;
+            } else if (strcmp(value, "balanced") == 0) {
+                power_profile = SLIPSTREAM_POWER_BALANCED;
+            } else if (strcmp(value, "battery-saving") == 0) {
+                power_profile = SLIPSTREAM_POWER_BATTERY_SAVING;
+            } else {
+                fprintf(stderr, "Client error: Invalid power profile: %s\n", value);
+                free(resolvers);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--metrics") == 0) {
+            metrics_enabled = true;
         } else if (slipstream_cli_match_option(argv[i], "gso", 'g', &value)) {
             if (!slipstream_cli_parse_bool(value, &gso)) {
                 fprintf(stderr, "Client error: Invalid GSO value\n");
@@ -118,6 +143,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Client error: Missing required --resolver option (at least one required)\n");
         free(resolvers);
         return 1;
+    }
+
+    if (!keep_alive_explicit) {
+        keep_alive_interval = power_profile == SLIPSTREAM_POWER_LOW_LATENCY ? 400 :
+            (power_profile == SLIPSTREAM_POWER_BATTERY_SAVING ? 0 : 1000);
     }
 
 #ifdef _WINDOWS
@@ -184,7 +214,7 @@ int main(int argc, char** argv) {
 
     const int exit_code = picoquic_slipstream_client(
         listen_port, addresses, resolver_count, domain,
-        congestion_control, gso, (size_t)keep_alive_interval);
+        congestion_control, gso, (size_t)keep_alive_interval, power_profile, metrics_enabled);
     free(addresses);
 
 #ifdef _WINDOWS

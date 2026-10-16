@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/param.h>
 #include <sys/poll.h>
+#include <sys/resource.h>
 
 #include "lua-resty-base-encoding-base32.h"
 #include "picoquic_config.h"
@@ -198,6 +199,22 @@ typedef struct st_slipstream_client_ctx_t {
     uint64_t resolver_selection_started_at;
     uint64_t resolver_selection_deadline_at;
     uint32_t active_poll_interval_us;
+    uint32_t active_poll_interval_min_us;
+    uint32_t active_poll_interval_max_us;
+    uint64_t resolver_health_interval_us;
+    uint64_t resolver_reselection_interval_us;
+    slipstream_power_profile_t power_profile;
+    bool metrics_enabled;
+    bool energy_saving_multipath;
+    uint64_t metrics_started_at;
+    uint64_t metrics_loop_wakeups;
+    uint64_t metrics_poll_requests;
+    uint64_t metrics_dns_queries;
+    uint64_t metrics_dns_query_bytes;
+    uint64_t metrics_dns_responses;
+    uint64_t metrics_dns_response_bytes;
+    uint64_t metrics_empty_responses;
+    uint64_t metrics_stream_data_bytes;
 } slipstream_client_ctx_t;
 
 char* client_domain_name = NULL;
@@ -208,6 +225,74 @@ static size_t client_query_payload_budget = 0;
 static size_t client_query_label_max = SLIPSTREAM_DNS_LEGACY_ENCODED_LABEL_MAX;
 static bool client_packed_queries_allowed = false;
 static const uint32_t client_response_mtu_max = SLIPSTREAM_CLIENT_RESPONSE_MTU_MAX;
+
+static const char* slipstream_power_profile_name(slipstream_power_profile_t profile) {
+    switch (profile) {
+    case SLIPSTREAM_POWER_LOW_LATENCY:
+        return "low-latency";
+    case SLIPSTREAM_POWER_BATTERY_SAVING:
+        return "battery-saving";
+    case SLIPSTREAM_POWER_BALANCED:
+    default:
+        return "balanced";
+    }
+}
+
+static void slipstream_client_apply_power_profile(slipstream_client_ctx_t* client_ctx,
+                                                  slipstream_power_profile_t profile) {
+    client_ctx->power_profile = profile;
+    client_ctx->energy_saving_multipath = profile == SLIPSTREAM_POWER_BATTERY_SAVING;
+    switch (profile) {
+    case SLIPSTREAM_POWER_LOW_LATENCY:
+        client_ctx->active_poll_interval_min_us = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
+        client_ctx->active_poll_interval_max_us = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US;
+        client_ctx->resolver_health_interval_us = SLIPSTREAM_RESOLVER_HEALTH_CHECK_INTERVAL_US;
+        client_ctx->resolver_reselection_interval_us = SLIPSTREAM_RESOLVER_RESELECTION_INTERVAL_US;
+        break;
+    case SLIPSTREAM_POWER_BATTERY_SAVING:
+        client_ctx->active_poll_interval_min_us = 250000;
+        client_ctx->active_poll_interval_max_us = 5000000;
+        client_ctx->resolver_health_interval_us = 30000000;
+        client_ctx->resolver_reselection_interval_us = 120000000;
+        break;
+    case SLIPSTREAM_POWER_BALANCED:
+    default:
+        client_ctx->active_poll_interval_min_us = 50000;
+        client_ctx->active_poll_interval_max_us = 1000000;
+        client_ctx->resolver_health_interval_us = 5000000;
+        client_ctx->resolver_reselection_interval_us = 30000000;
+        break;
+    }
+    client_ctx->active_poll_interval_us = client_ctx->active_poll_interval_min_us;
+}
+
+static void slipstream_client_report_metrics(const slipstream_client_ctx_t* client_ctx) {
+    if (client_ctx == NULL || !client_ctx->metrics_enabled) {
+        return;
+    }
+
+    struct rusage usage = {0};
+    (void)getrusage(RUSAGE_SELF, &usage);
+    const uint64_t user_us = (uint64_t)usage.ru_utime.tv_sec * 1000000ULL + (uint64_t)usage.ru_utime.tv_usec;
+    const uint64_t system_us = (uint64_t)usage.ru_stime.tv_sec * 1000000ULL + (uint64_t)usage.ru_stime.tv_usec;
+    const uint64_t elapsed_us = picoquic_current_time() - client_ctx->metrics_started_at;
+    fprintf(stderr,
+            "Client energy metrics: profile=%s elapsed_ms=%llu cpu_user_ms=%llu cpu_system_ms=%llu "
+            "loop_wakeups=%llu poll_requests=%llu dns_queries=%llu dns_query_bytes=%llu "
+            "dns_responses=%llu dns_response_bytes=%llu empty_responses=%llu stream_data_bytes=%llu\n",
+            slipstream_power_profile_name(client_ctx->power_profile),
+            (unsigned long long)(elapsed_us / 1000),
+            (unsigned long long)(user_us / 1000),
+            (unsigned long long)(system_us / 1000),
+            (unsigned long long)client_ctx->metrics_loop_wakeups,
+            (unsigned long long)client_ctx->metrics_poll_requests,
+            (unsigned long long)client_ctx->metrics_dns_queries,
+            (unsigned long long)client_ctx->metrics_dns_query_bytes,
+            (unsigned long long)client_ctx->metrics_dns_responses,
+            (unsigned long long)client_ctx->metrics_dns_response_bytes,
+            (unsigned long long)client_ctx->metrics_empty_responses,
+            (unsigned long long)client_ctx->metrics_stream_data_bytes);
+}
 
 #define SLIPSTREAM_DNS_NAME_BUFSIZE 255
 
@@ -363,10 +448,10 @@ static void slipstream_client_process_control_stream(picoquic_cnx_t* cnx,
 
 static void slipstream_client_note_poll_activity(slipstream_client_ctx_t* client_ctx) {
     if (client_ctx != NULL) {
-        client_ctx->active_poll_interval_us = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
+        client_ctx->active_poll_interval_us = client_ctx->active_poll_interval_min_us;
         if (client_ctx->cnx != NULL) {
             picoquic_set_app_wake_time(client_ctx->cnx,
-                picoquic_current_time() + SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US);
+                picoquic_current_time() + client_ctx->active_poll_interval_min_us);
         }
     }
 }
@@ -378,16 +463,17 @@ static void slipstream_client_note_empty_poll(slipstream_client_ctx_t* client_ct
     }
 
     uint32_t interval = client_ctx->active_poll_interval_us;
-    if (interval < SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US) {
-        interval = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
+    if (interval < client_ctx->active_poll_interval_min_us) {
+        interval = client_ctx->active_poll_interval_min_us;
     }
-    if (interval < SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US) {
+    if (interval < client_ctx->active_poll_interval_max_us) {
         interval *= 2;
-        if (interval > SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US) {
-            interval = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US;
+        if (interval > client_ctx->active_poll_interval_max_us) {
+            interval = client_ctx->active_poll_interval_max_us;
         }
     }
     client_ctx->active_poll_interval_us = interval;
+    client_ctx->metrics_empty_responses++;
     picoquic_set_app_wake_time(client_ctx->cnx, picoquic_current_time() + interval);
 }
 
@@ -443,6 +529,7 @@ ssize_t client_encode_segment(dns_packet_t* packet, size_t* packet_len, const un
 }
 
 ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, size_t* segment_len, struct sockaddr_storage* peer_addr, struct sockaddr_storage* local_addr) {
+    slipstream_client_ctx_t* client_ctx = (slipstream_client_ctx_t*)callback_ctx;
     // optimize path for single segment
     if (src_buf_len <= *segment_len) {
 #ifdef NOENCODE
@@ -462,6 +549,11 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
 
         *dest_buf = packet;
         *segment_len = packet_len;
+
+        if (client_ctx != NULL) {
+            client_ctx->metrics_dns_queries++;
+            client_ctx->metrics_dns_query_bytes += packet_len;
+        }
 
         return packet_len;
     }
@@ -500,6 +592,10 @@ ssize_t client_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
 
         current_packet += packet_len;
         segment += current_segment_len;
+        if (client_ctx != NULL) {
+            client_ctx->metrics_dns_queries++;
+            client_ctx->metrics_dns_query_bytes += packet_len;
+        }
     }
 
     *dest_buf = packets;
@@ -535,6 +631,11 @@ ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
 
     if (query->rcode == RCODE_NAME_ERROR) {
         // returned when the server has nothing to send
+        slipstream_client_ctx_t* client_ctx = (slipstream_client_ctx_t*)callback_ctx;
+        if (client_ctx != NULL) {
+            client_ctx->metrics_dns_responses++;
+            client_ctx->metrics_dns_response_bytes += src_buf_len;
+        }
         slipstream_client_note_empty_poll((slipstream_client_ctx_t*)callback_ctx);
         return 0;
     }
@@ -558,7 +659,11 @@ ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     if (answer_txt->len > PICOQUIC_MAX_PACKET_SIZE) {
         return 0;
     }
-    slipstream_client_note_poll_activity((slipstream_client_ctx_t*)callback_ctx);
+    slipstream_client_ctx_t* client_ctx = (slipstream_client_ctx_t*)callback_ctx;
+    if (client_ctx != NULL) {
+        client_ctx->metrics_dns_responses++;
+        client_ctx->metrics_dns_response_bytes += src_buf_len;
+    }
     memcpy(*dest_buf, answer_txt->text, answer_txt->len);
 
     return answer_txt->len;
@@ -728,8 +833,8 @@ static void slipstream_client_schedule_active_poll(slipstream_client_ctx_t* clie
     }
 
     uint32_t interval = client_ctx->active_poll_interval_us;
-    if (interval < SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US) {
-        interval = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
+    if (interval < client_ctx->active_poll_interval_min_us) {
+        interval = client_ctx->active_poll_interval_min_us;
         client_ctx->active_poll_interval_us = interval;
     }
     const uint64_t next_poll = current_time + interval;
@@ -1425,7 +1530,7 @@ static void slipstream_client_finish_resolver_selection(slipstream_client_ctx_t*
     slipstream_client_log_resolver_selection(client_ctx, best_index, has_sample, current_time);
     client_ctx->resolver_selection_in_progress = false;
     client_ctx->resolver_selection_done = true;
-    client_ctx->resolver_reselection_next_at = current_time + SLIPSTREAM_RESOLVER_RESELECTION_INTERVAL_US;
+    client_ctx->resolver_reselection_next_at = current_time + client_ctx->resolver_reselection_interval_us;
 
     if (has_sample && best_index != client_ctx->active_resolver_index) {
         slipstream_client_select_resolver(client_ctx, best_index, current_time, false, "better path");
@@ -1503,7 +1608,7 @@ static void slipstream_client_start_resolver_selection(slipstream_client_ctx_t* 
     client_ctx->resolver_selection_done = false;
     client_ctx->resolver_selection_started_at = current_time;
     client_ctx->resolver_selection_deadline_at = current_time + SLIPSTREAM_RESOLVER_SELECTION_TIMEOUT_US;
-    client_ctx->resolver_reselection_next_at = current_time + SLIPSTREAM_RESOLVER_RESELECTION_INTERVAL_US;
+    client_ctx->resolver_reselection_next_at = current_time + client_ctx->resolver_reselection_interval_us;
 
     uint64_t active_path_id = cnx->path[0]->unique_path_id;
     slipstream_client_record_resolver_path_id(client_ctx, client_ctx->active_resolver_index, active_path_id);
@@ -1597,7 +1702,7 @@ static void slipstream_client_run_resolver_health_check(slipstream_client_ctx_t*
         current_time < client_ctx->resolver_health_next_at) {
         return;
     }
-    client_ctx->resolver_health_next_at = current_time + SLIPSTREAM_RESOLVER_HEALTH_CHECK_INTERVAL_US;
+    client_ctx->resolver_health_next_at = current_time + client_ctx->resolver_health_interval_us;
 
     if (client_ctx->cnx->path[0] != NULL &&
         client_ctx->active_resolver_index < client_ctx->server_address_count) {
@@ -1610,6 +1715,7 @@ static void slipstream_client_run_resolver_health_check(slipstream_client_ctx_t*
     slipstream_client_discover_resolver_paths(client_ctx);
     slipstream_client_maybe_finish_resolver_selection(client_ctx, current_time);
     if (!client_ctx->resolver_selection_in_progress &&
+        !client_ctx->energy_saving_multipath &&
         (client_ctx->resolver_reselection_next_at == 0 ||
          current_time >= client_ctx->resolver_reselection_next_at)) {
         slipstream_client_start_resolver_selection(client_ctx, client_ctx->cnx, current_time);
@@ -1790,6 +1896,9 @@ void slipstream_add_paths(slipstream_client_ctx_t* client_ctx) {
         }
         return;
     }
+    if (client_ctx->energy_saving_multipath && !client_ctx->resolver_failover_pending) {
+        return;
+    }
 
     uint64_t current_time = picoquic_current_time();
     // add rest of the resolvers
@@ -1868,6 +1977,7 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
 
     switch (cb_mode) {
     case picoquic_packet_loop_before_select:
+        client_ctx->metrics_loop_wakeups++;
         {
             uint64_t current_time = picoquic_current_time();
             slipstream_client_check_connect_timeout(client_ctx, current_time);
@@ -1909,8 +2019,8 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
 
         if (client_ctx->ready) {
             uint64_t current_time = picoquic_current_time();
-            slipstream_add_paths(client_ctx);
             slipstream_client_run_resolver_health_check(client_ctx, current_time);
+            slipstream_add_paths(client_ctx);
         }
         slipstream_client_mark_active_pass(client_ctx);
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
@@ -1922,6 +2032,7 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
         }
 
         slipstream_client_mark_active_pass(client_ctx);
+        client_ctx->metrics_poll_requests++;
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
 
         break;
@@ -2134,6 +2245,7 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
         // printf("[%lu:%d] quic_recv->send %lu bytes\n", stream_id, stream_ctx->fd, length);
         if (length > 0) {
             slipstream_client_note_poll_activity(client_ctx);
+            client_ctx->metrics_stream_data_bytes += length;
             if (slipstream_client_send_all(stream_ctx->fd, bytes, length) != 0) {
                 if (errno == EPIPE) {
                     /* Connection closed */
@@ -2291,7 +2403,9 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
                                                  active_path_id, "applied");
         }
         picoquic_subscribe_to_quality_update(cnx, 0, SLIPSTREAM_RESOLVER_SELECTION_RTT_DELTA_US);
-        slipstream_client_start_resolver_selection(client_ctx, cnx, picoquic_current_time());
+        if (!client_ctx->energy_saving_multipath) {
+            slipstream_client_start_resolver_selection(client_ctx, cnx, picoquic_current_time());
+        }
         slipstream_add_paths(client_ctx);
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
         break;
@@ -2318,6 +2432,7 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
     case picoquic_callback_app_wakeup:
         if (client_ctx->ready && client_ctx->first_stream != NULL) {
             cnx->is_poll_requested = 1;
+            client_ctx->metrics_poll_requests++;
             slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
         }
         else {
@@ -2391,7 +2506,7 @@ static int slipstream_connect(struct sockaddr_storage* server_address,
     return ret;
 }
 
-int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addresses, size_t server_address_count, const char* domain_name, const char* cc_algo_id, bool gso, const size_t keep_alive_interval) {
+int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addresses, size_t server_address_count, const char* domain_name, const char* cc_algo_id, bool gso, const size_t keep_alive_interval, slipstream_power_profile_t power_profile, bool metrics_enabled) {
     /* Start: start the QUIC process */
     int ret = 0;
     uint64_t current_time = 0;
@@ -2472,7 +2587,9 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     client_ctx.server_addresses = server_addresses;
     client_ctx.server_address_count = server_address_count;
     client_ctx.keep_alive_interval = keep_alive_interval;
-    client_ctx.active_poll_interval_us = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
+    client_ctx.metrics_enabled = metrics_enabled;
+    client_ctx.metrics_started_at = current_time;
+    slipstream_client_apply_power_profile(&client_ctx, power_profile);
     client_ctx.reconnect_delay = 1000000;
     client_ctx.next_resolver_index = 0;
     client_ctx.resolver_probe_next_at = calloc(server_address_count, sizeof(*client_ctx.resolver_probe_next_at));
@@ -2609,6 +2726,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     // picoquic_packet_loop_v3(&thread_ctx);
     slipstream_packet_loop(&thread_ctx);
     ret = thread_ctx.return_code;
+    slipstream_client_report_metrics(&client_ctx);
 
     /* And finish. */
     fprintf(stderr, "Client exit, ret = %d\n", ret);

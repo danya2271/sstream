@@ -41,6 +41,30 @@ $ slipstream-client \
   --domain=test.com
 ```
 
+### Power profiles and diagnostics
+
+The client supports three opt-in power profiles:
+
+* `low-latency` keeps short idle polling and the fastest resolver health checks.
+* `balanced` uses moderate idle backoff and resolver maintenance intervals.
+* `battery-saving` backs off empty polls, disables standby multipath probing by
+  default, and keeps resolver failover available through a controlled reconnect.
+
+For a reproducible desktop baseline, enable counters explicitly:
+
+```shell
+$ slipstream-client \
+  --resolver=1.1.1.1 \
+  --domain=test.com \
+  --power-profile=battery-saving \
+  --metrics
+```
+
+The process prints DNS query/response counts and bytes, empty responses,
+poll requests, event-loop wakeups, stream bytes, elapsed time, and process CPU
+time on exit. These counters measure the proxy process; phone battery results
+still require a device-side run with Android battery statistics or Perfetto.
+
 
 ### Configuration of DNS records
 

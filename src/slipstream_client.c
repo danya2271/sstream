@@ -1725,10 +1725,17 @@ static void slipstream_client_maybe_failover_active_resolver(slipstream_client_c
     bool has_sample = false;
     size_t best_index = slipstream_client_best_sampled_resolver(client_ctx, &has_sample, current_time);
     if (!has_sample || best_index == active_index || best_index >= client_ctx->server_address_count) {
-        fprintf(stderr,
-                "Client active resolver unhealthy, but no verified better resolver is available yet; keeping current resolver\n");
-        client_ctx->active_resolver_bad_windows = 0;
-        return;
+        if (client_ctx->energy_saving_multipath) {
+            best_index = slipstream_client_next_resolver_index(client_ctx, active_index);
+            fprintf(stderr,
+                    "Client active resolver unhealthy without standby sample; battery-saving failover will try resolver index=%zu/%zu\n",
+                    best_index + 1, client_ctx->server_address_count);
+        } else {
+            fprintf(stderr,
+                    "Client active resolver unhealthy, but no verified better resolver is available yet; keeping current resolver\n");
+            client_ctx->active_resolver_bad_windows = 0;
+            return;
+        }
     }
 
     uint64_t loss_permille = client_ctx->resolver_loss_permille == NULL ? 0 :

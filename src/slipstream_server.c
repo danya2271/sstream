@@ -143,6 +143,9 @@ typedef struct st_slipstream_server_ctx_t {
     picoquic_network_thread_ctx_t* thread_ctx;
     slipstream_pollset_t* pollset;
     struct sockaddr_storage upstream_addr;
+    uint8_t energy_policy[sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1 + 1 + 4];
+    size_t energy_policy_length;
+    bool energy_policy_received;
     struct st_slipstream_server_ctx_t* prev_ctx;
     struct st_slipstream_server_ctx_t* next_ctx;
 } slipstream_server_ctx_t;
@@ -151,6 +154,41 @@ static void slipstream_server_send_query_pack_capability(picoquic_cnx_t* cnx) {
     const uint8_t control[] = SLIPSTREAM_QUERY_PACK_CONTROL;
     const uint64_t stream_id = picoquic_get_next_local_stream_id(cnx, 1);
     (void)picoquic_add_to_stream(cnx, stream_id, control, sizeof(control) - 1, 1);
+}
+
+static void slipstream_server_process_energy_policy(slipstream_server_ctx_t* server_ctx,
+                                                    const uint8_t* bytes, size_t length) {
+    const size_t policy_size = sizeof(server_ctx->energy_policy);
+    if (server_ctx->energy_policy_received || server_ctx->energy_policy_length >= policy_size) {
+        return;
+    }
+    const size_t remaining = policy_size - server_ctx->energy_policy_length;
+    const size_t copy_length = length < remaining ? length : remaining;
+    memcpy(server_ctx->energy_policy + server_ctx->energy_policy_length, bytes, copy_length);
+    server_ctx->energy_policy_length += copy_length;
+    if (server_ctx->energy_policy_length < policy_size) {
+        return;
+    }
+
+    if (memcmp(server_ctx->energy_policy, SLIPSTREAM_ENERGY_POLICY_CONTROL,
+               sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1) != 0) {
+        server_ctx->energy_policy_length = 0;
+        return;
+    }
+    const size_t profile_offset = sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1;
+    const size_t budget_offset = profile_offset + 1;
+    const uint8_t profile = server_ctx->energy_policy[profile_offset];
+    const uint32_t budget_ms = (uint32_t)server_ctx->energy_policy[budget_offset] |
+        ((uint32_t)server_ctx->energy_policy[budget_offset + 1] << 8) |
+        ((uint32_t)server_ctx->energy_policy[budget_offset + 2] << 16) |
+        ((uint32_t)server_ctx->energy_policy[budget_offset + 3] << 24);
+    if (profile > SLIPSTREAM_POWER_BATTERY_SAVING || budget_ms == 0) {
+        server_ctx->energy_policy_length = 0;
+        return;
+    }
+    server_ctx->energy_policy_received = true;
+    fprintf(stderr, "Server energy policy received: profile=%u idle-budget-ms=%u\n",
+            profile, budget_ms);
 }
 
 /* Helper to retain context (increment ref count) */
@@ -788,6 +826,12 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
     case picoquic_callback_stream_data:
     case picoquic_callback_stream_fin:
         if (stream_ctx == NULL) {
+            if ((stream_id & 3) == 2) {
+                if (length > 0) {
+                    slipstream_server_process_energy_policy(server_ctx, bytes, length);
+                }
+                return 0;
+            }
             stream_ctx = slipstream_server_create_stream_ctx(server_ctx, stream_id);
             if (stream_ctx == NULL || picoquic_set_app_stream_ctx(cnx, stream_id, stream_ctx) != 0) {
                 if (stream_ctx != NULL) {

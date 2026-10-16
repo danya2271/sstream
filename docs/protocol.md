@@ -99,6 +99,16 @@ And, “An endpoint can migrate a connection to a new local address by sending p
 
 The polling mechanism in slipstream builds upon dnstt's strategy of replying to every server reply with a poll message.
 To ensure that poll messages are considered as part of QUIC's congestion control counters in slipstream, we introduce a new QUIC frame type for polling.
+
+## Energy policy capability
+
+Clients may open a unidirectional QUIC stream and send the backward-compatible
+`SSEP1` policy record. The record is 10 bytes: the five-byte magic, one profile
+byte (`0` low-latency, `1` balanced, `2` battery-saving), and a four-byte
+little-endian idle-latency budget in milliseconds. Servers that do not recognize
+the record ignore the reserved unidirectional stream; clients continue to use
+the normal DNS polling protocol. The record communicates the client's energy
+budget without changing QUIC cryptography or the DNS wire format.
 The poll frame is a frame with size 0, such that the only space used is the frame type.
 To prevent an infinitely growing number of poll messages pinging back-and-forth, QUIC should consider poll frames as non-ACK-eliciting frames, allowing QUIC to ignore responding to poll messages when the server has no data to send, in turn preventing new poll messages from being sent at the client.
 If possible, we replace an outgoing poll message with a real frame that contains data.

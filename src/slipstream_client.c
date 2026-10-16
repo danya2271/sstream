@@ -210,6 +210,7 @@ typedef struct st_slipstream_client_ctx_t {
     slipstream_power_profile_t power_profile;
     bool metrics_enabled;
     bool energy_saving_multipath;
+    bool energy_policy_sent;
     uint64_t metrics_started_at;
     uint64_t metrics_loop_wakeups;
     uint64_t metrics_poll_requests;
@@ -451,6 +452,29 @@ static void slipstream_client_process_control_stream(picoquic_cnx_t* cnx,
         } else {
             client_ctx->control_match_pos = bytes[i] == (uint8_t)magic[0] ? 1 : 0;
         }
+    }
+}
+
+static void slipstream_client_send_energy_policy(picoquic_cnx_t* cnx,
+                                                 slipstream_client_ctx_t* client_ctx) {
+    if (client_ctx->energy_policy_sent) {
+        return;
+    }
+    uint8_t policy[sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1 + 1 + 4] = {0};
+    memcpy(policy, SLIPSTREAM_ENERGY_POLICY_CONTROL, sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1);
+    policy[sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1] = (uint8_t)client_ctx->power_profile;
+    const uint32_t idle_budget_ms = client_ctx->active_poll_interval_max_us / 1000;
+    const size_t offset = sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1 + 1;
+    policy[offset] = (uint8_t)(idle_budget_ms & 0xff);
+    policy[offset + 1] = (uint8_t)((idle_budget_ms >> 8) & 0xff);
+    policy[offset + 2] = (uint8_t)((idle_budget_ms >> 16) & 0xff);
+    policy[offset + 3] = (uint8_t)((idle_budget_ms >> 24) & 0xff);
+
+    const uint64_t stream_id = picoquic_get_next_local_stream_id(cnx, 1);
+    if (picoquic_add_to_stream(cnx, stream_id, policy, sizeof(policy), 1) == 0) {
+        client_ctx->energy_policy_sent = true;
+        fprintf(stderr, "Client energy policy negotiated: profile=%s idle-budget-ms=%u\n",
+                slipstream_power_profile_name(client_ctx->power_profile), idle_budget_ms);
     }
 }
 
@@ -2373,6 +2397,7 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
     case picoquic_callback_ready:
         fprintf(stderr, "Client QUIC connection confirmed\n");
         client_ctx->ready = true;
+        slipstream_client_send_energy_policy(cnx, client_ctx);
         client_ctx->reconnect_delay = 1000000;
         client_ctx->connect_started_at = 0;
         client_ctx->next_resolver_index = client_ctx->active_resolver_index;

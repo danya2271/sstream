@@ -9,6 +9,7 @@
 #include <autoqlog.h>
 #endif
 #include <pthread.h>
+#include <slipstream_pollset.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <arpa/nameser.h>
@@ -140,6 +141,7 @@ typedef struct st_slipstream_server_ctx_t {
     picoquic_cnx_t* cnx;
     slipstream_server_stream_ctx_t* first_stream;
     picoquic_network_thread_ctx_t* thread_ctx;
+    slipstream_pollset_t* pollset;
     struct sockaddr_storage upstream_addr;
     struct st_slipstream_server_ctx_t* prev_ctx;
     struct st_slipstream_server_ctx_t* next_ctx;
@@ -165,6 +167,26 @@ void slipstream_stream_release(slipstream_server_stream_ctx_t* ctx) {
         if (ctx->pipefd[1] != -1) close(ctx->pipefd[1]);
         free(ctx);
         // DBG_PRINTF("Stream context freed from memory", NULL);
+    }
+}
+
+static void slipstream_server_pollset_retain(void* item) {
+    slipstream_stream_retain((slipstream_server_stream_ctx_t*)item);
+}
+
+static void slipstream_server_pollset_release(void* item) {
+    slipstream_stream_release((slipstream_server_stream_ctx_t*)item);
+}
+
+static void slipstream_server_pollset_ready(void* callback_ctx, void* item) {
+    slipstream_server_ctx_t* server_ctx = callback_ctx;
+    slipstream_server_stream_ctx_t* stream_ctx = item;
+    if (stream_ctx->fd != -1) {
+        stream_ctx->set_active = 1;
+    }
+    __sync_lock_release(&stream_ctx->poller_active);
+    if (server_ctx->thread_ctx != NULL) {
+        (void)picoquic_wake_up_network_thread(server_ctx->thread_ctx);
     }
 }
 
@@ -477,6 +499,10 @@ static void slipstream_server_free_stream_context(slipstream_server_ctx_t* serve
         stream_ctx->stream_id = UINT64_MAX;
     }
 
+    if (server_ctx->pollset != NULL) {
+        slipstream_pollset_remove(server_ctx->pollset, stream_ctx);
+    }
+
     // 2. Close FDs immediately to interrupt any blocking calls in threads
     if (stream_ctx->fd != -1) {
         close(stream_ctx->fd);
@@ -562,78 +588,17 @@ int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
     return 0;
 }
 
-typedef struct st_slipstream_server_poller_args {
-    int fd;
-    picoquic_cnx_t* cnx;
-    slipstream_server_ctx_t* server_ctx;
-    slipstream_server_stream_ctx_t* stream_ctx;
-} slipstream_server_poller_args;
-
-static void* slipstream_server_poller(void* arg);
-
 static void slipstream_server_arm_poller(picoquic_cnx_t* cnx,
                                          slipstream_server_ctx_t* server_ctx,
                                          slipstream_server_stream_ctx_t* stream_ctx) {
+    (void)cnx;
     if (!__sync_bool_compare_and_swap(&stream_ctx->poller_active, 0, 1)) {
         return;
     }
-
-    slipstream_server_poller_args* args = malloc(sizeof(slipstream_server_poller_args));
-    if (args == NULL) {
+    if (server_ctx->pollset == NULL ||
+        slipstream_pollset_add(server_ctx->pollset, stream_ctx->fd, stream_ctx) != 0) {
         __sync_lock_release(&stream_ctx->poller_active);
-        return;
     }
-    args->fd = stream_ctx->fd;
-    args->cnx = cnx;
-    args->server_ctx = server_ctx;
-    args->stream_ctx = stream_ctx;
-
-    slipstream_stream_retain(stream_ctx);
-    pthread_t thread;
-    if (slipstream_create_detached_thread(&thread, slipstream_server_poller, args,
-                                          SLIPSTREAM_THREAD_STACK_SMALL) != 0) {
-        free(args);
-        slipstream_stream_release(stream_ctx);
-        __sync_lock_release(&stream_ctx->poller_active);
-        return;
-    }
-
-}
-
-static void* slipstream_server_poller(void* arg) {
-    slipstream_server_poller_args* args = arg;
-    slipstream_server_stream_ctx_t* stream_ctx = args->stream_ctx;
-
-    while (1) {
-        struct pollfd fds;
-        fds.fd = args->fd;
-        fds.events = POLLIN;
-        fds.revents = 0;
-
-        int ret = poll(&fds, 1, 1000);
-
-        // If poll fails (likely because FD was closed by main thread), exit
-        if (ret < 0) {
-            // perror("poll() failed");
-            break;
-        }
-        if (ret == 0) continue;
-
-        if (stream_ctx->fd != -1) {
-            stream_ctx->set_active = 1;
-        }
-        ret = picoquic_wake_up_network_thread(args->server_ctx->thread_ctx);
-        if (ret != 0) {
-            DBG_PRINTF("poll: could not wake up network thread, ret = %d", ret);
-        }
-        break;
-    }
-
-    // Release context reference held by this thread
-    __sync_lock_release(&stream_ctx->poller_active);
-    slipstream_stream_release(stream_ctx);
-    free(args);
-    pthread_exit(NULL);
 }
 
 static void slipstream_server_close_pipe_write_end(slipstream_server_stream_ctx_t* stream_ctx) {
@@ -1084,6 +1049,18 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     thread_ctx.loop_callback = slipstream_server_sockloop_callback;
     thread_ctx.loop_callback_ctx = &default_context;
 
+    const slipstream_pollset_ops_t pollset_ops = {
+        .retain = slipstream_server_pollset_retain,
+        .release = slipstream_server_pollset_release,
+        .ready = slipstream_server_pollset_ready,
+    };
+    default_context.pollset = slipstream_pollset_create(&pollset_ops, &default_context);
+    if (default_context.pollset == NULL) {
+        fprintf(stderr, "Could not create shared TCP pollset\n");
+        picoquic_free(quic);
+        return -1;
+    }
+
     picoquic_open_network_wake_up(&thread_ctx, &ret);
     default_context.thread_ctx = &thread_ctx;
 
@@ -1094,6 +1071,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     slipstream_packet_loop(&thread_ctx);
     ret = thread_ctx.return_code;
 
+    slipstream_pollset_destroy(default_context.pollset);
     picoquic_free(quic);
     return ret;
 }

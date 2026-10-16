@@ -15,12 +15,15 @@
 #include <pthread.h>
 #include <signal.h>
 #include <slipstream_sockloop.h>
+#include <slipstream_pollset.h>
 #include <stdbool.h>
 #include <arpa/nameser.h>
 #include <sys/ioctl.h>
 #include <sys/param.h>
 #include <sys/poll.h>
+#ifndef _WINDOWS
 #include <sys/resource.h>
+#endif
 
 #include "lua-resty-base-encoding-base32.h"
 #include "picoquic_config.h"
@@ -156,6 +159,7 @@ typedef struct st_slipstream_client_ctx_t {
     picoquic_cnx_t* cnx;
     slipstream_client_stream_ctx_t* first_stream;
     picoquic_network_thread_ctx_t* thread_ctx;
+    slipstream_pollset_t* pollset;
     struct st_address_t* server_addresses;
     size_t server_address_count;
     bool ready;
@@ -271,10 +275,14 @@ static void slipstream_client_report_metrics(const slipstream_client_ctx_t* clie
         return;
     }
 
+    uint64_t user_us = 0;
+    uint64_t system_us = 0;
+#ifndef _WINDOWS
     struct rusage usage = {0};
     (void)getrusage(RUSAGE_SELF, &usage);
-    const uint64_t user_us = (uint64_t)usage.ru_utime.tv_sec * 1000000ULL + (uint64_t)usage.ru_utime.tv_usec;
-    const uint64_t system_us = (uint64_t)usage.ru_stime.tv_sec * 1000000ULL + (uint64_t)usage.ru_stime.tv_usec;
+    user_us = (uint64_t)usage.ru_utime.tv_sec * 1000000ULL + (uint64_t)usage.ru_utime.tv_usec;
+    system_us = (uint64_t)usage.ru_stime.tv_sec * 1000000ULL + (uint64_t)usage.ru_stime.tv_usec;
+#endif
     const uint64_t elapsed_us = picoquic_current_time() - client_ctx->metrics_started_at;
     fprintf(stderr,
             "Client energy metrics: profile=%s elapsed_ms=%llu cpu_user_ms=%llu cpu_system_ms=%llu "
@@ -697,6 +705,28 @@ static void slipstream_client_stream_retain(slipstream_client_stream_ctx_t* stre
     __sync_add_and_fetch(&stream_ctx->ref_count, 1);
 }
 
+static void slipstream_client_stream_release(slipstream_client_stream_ctx_t* stream_ctx);
+
+static void slipstream_client_pollset_retain(void* item) {
+    slipstream_client_stream_retain((slipstream_client_stream_ctx_t*)item);
+}
+
+static void slipstream_client_pollset_release(void* item) {
+    slipstream_client_stream_release((slipstream_client_stream_ctx_t*)item);
+}
+
+static void slipstream_client_pollset_ready(void* callback_ctx, void* item) {
+    slipstream_client_ctx_t* client_ctx = callback_ctx;
+    slipstream_client_stream_ctx_t* stream_ctx = item;
+    if (stream_ctx->fd != -1) {
+        stream_ctx->set_active = 1;
+    }
+    __sync_lock_release(&stream_ctx->poller_active);
+    if (client_ctx->thread_ctx != NULL) {
+        (void)picoquic_wake_up_network_thread(client_ctx->thread_ctx);
+    }
+}
+
 static void slipstream_client_stream_release(slipstream_client_stream_ctx_t* stream_ctx) {
     if (__sync_sub_and_fetch(&stream_ctx->ref_count, 1) == 0) {
         if (stream_ctx->fd != -1) {
@@ -723,6 +753,9 @@ static void slipstream_client_free_stream_ctx(slipstream_client_ctx_t* client_ct
         stream_ctx->stream_id = UINT64_MAX;
     }
 
+    if (client_ctx->pollset != NULL) {
+        slipstream_pollset_remove(client_ctx->pollset, stream_ctx);
+    }
     if (stream_ctx->fd != -1) {
         close(stream_ctx->fd);
         stream_ctx->fd = -1;
@@ -1981,6 +2014,33 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
         {
             uint64_t current_time = picoquic_current_time();
             slipstream_client_check_connect_timeout(client_ctx, current_time);
+            uint64_t next_deadline = current_time + 30000000;
+            if (!client_ctx->ready && client_ctx->connect_started_at != 0) {
+                const uint64_t deadline = client_ctx->connect_started_at + SLIPSTREAM_RESOLVER_CONNECT_TIMEOUT_US;
+                if (deadline < next_deadline) next_deadline = deadline;
+            }
+            if (client_ctx->reconnect_pending && client_ctx->reconnect_at < next_deadline) {
+                next_deadline = client_ctx->reconnect_at;
+            }
+            if (client_ctx->ready) {
+                if (client_ctx->resolver_health_next_at != 0 &&
+                    client_ctx->resolver_health_next_at < next_deadline) {
+                    next_deadline = client_ctx->resolver_health_next_at;
+                }
+                if (!client_ctx->energy_saving_multipath &&
+                    client_ctx->resolver_reselection_next_at != 0 &&
+                    client_ctx->resolver_reselection_next_at < next_deadline) {
+                    next_deadline = client_ctx->resolver_reselection_next_at;
+                }
+                if (client_ctx->resolver_probe_next_at != NULL) {
+                    for (size_t i = 0; i < client_ctx->server_address_count; i++) {
+                        const uint64_t deadline = client_ctx->resolver_probe_next_at[i];
+                        if (deadline != 0 && deadline < next_deadline) next_deadline = deadline;
+                    }
+                }
+            }
+            client_ctx->thread_ctx->param->delay_max = (int64_t)(next_deadline > current_time ?
+                next_deadline - current_time : 1000);
         }
 
         if (should_shutdown) {
@@ -2051,87 +2111,17 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
     return 0;
 }
 
-typedef struct st_slipstream_client_poller_args {
-    int fd;
-    picoquic_cnx_t* cnx;
-    slipstream_client_ctx_t* client_ctx;
-    slipstream_client_stream_ctx_t* stream_ctx;
-} slipstream_client_poller_args;
-
-static void* slipstream_client_poller(void* arg);
-
 static void slipstream_client_arm_poller(picoquic_cnx_t* cnx,
                                          slipstream_client_ctx_t* client_ctx,
                                          slipstream_client_stream_ctx_t* stream_ctx) {
+    (void)cnx;
     if (!__sync_bool_compare_and_swap(&stream_ctx->poller_active, 0, 1)) {
         return;
     }
-
-    slipstream_client_poller_args* args = malloc(sizeof(slipstream_client_poller_args));
-    if (args == NULL) {
+    if (client_ctx->pollset == NULL ||
+        slipstream_pollset_add(client_ctx->pollset, stream_ctx->fd, stream_ctx) != 0) {
         __sync_lock_release(&stream_ctx->poller_active);
-        return;
     }
-    args->fd = stream_ctx->fd;
-    args->cnx = cnx;
-    args->client_ctx = client_ctx;
-    args->stream_ctx = stream_ctx;
-
-    slipstream_client_stream_retain(stream_ctx);
-    pthread_t thread;
-    if (slipstream_create_detached_thread(&thread, slipstream_client_poller, args,
-                                          SLIPSTREAM_THREAD_STACK_SMALL) != 0) {
-        perror("pthread_create() failed for client poller");
-        slipstream_client_stream_release(stream_ctx);
-        __sync_lock_release(&stream_ctx->poller_active);
-        free(args);
-        return;
-    }
-
-#ifdef __APPLE__
-    pthread_setname_np("slipstream_client_poller");
-#else
-    pthread_setname_np(thread, "slipstream_client_poller");
-#endif
-}
-
-static void* slipstream_client_poller(void* arg) {
-    slipstream_client_poller_args* args = arg;
-    slipstream_client_stream_ctx_t* stream_ctx = args->stream_ctx;
-
-    while (1) {
-        struct pollfd fds;
-        fds.fd = args->fd;
-        fds.events = POLLIN;
-        fds.revents = 0;
-
-        /* add timeout handlilng */
-        int ret = poll(&fds, 1, 1000);
-        if (ret < 0) {
-            perror("poll() failed");
-            break;
-        }
-        if (ret == 0) {
-            continue;
-        }
-
-        if (stream_ctx->fd != -1) {
-            stream_ctx->set_active = 1;
-        }
-
-        ret = picoquic_wake_up_network_thread(args->client_ctx->thread_ctx);
-        if (ret != 0) {
-            fprintf(stderr, "poll: could not wake up network thread, ret = %d\n", ret);
-        }
-        DBG_PRINTF("[%lu:%d] wakeup", stream_ctx->stream_id, args->fd);
-
-        break;
-    }
-
-    __sync_lock_release(&stream_ctx->poller_active);
-    slipstream_client_stream_release(stream_ctx);
-    free(args);
-    pthread_exit(NULL);
 }
 
 typedef struct st_slipstream_client_accepter_args {
@@ -2554,11 +2544,11 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     config.alpn = SLIPSTREAM_ALPN;
 
     fprintf(stderr,
-            "Client starting: listen=0.0.0.0:%d domain=%s resolvers=%zu query-mtu=%d response-mtu=%u cid-len=%d dns-query-payload=%zu packed-query-payload=%zu packed-queries=%s cc=%s gso=%s keepalive=%zu\n",
+            "Client starting: listen=0.0.0.0:%d domain=%s resolvers=%zu query-mtu=%d response-mtu=%u cid-len=%d dns-query-payload=%zu packed-query-payload=%zu packed-queries=%s cc=%s gso=%s keepalive=%zu power-profile=%s\n",
             listen_port, domain_name, server_address_count, mtu, client_response_mtu_max,
             SLIPSTREAM_CONNECTION_ID_LEN, client_query_payload_budget, client_packed_query_payload_budget,
             client_packed_queries_allowed ? "on" : "off", cc_algo_id, gso ? "on" : "off",
-            keep_alive_interval);
+            keep_alive_interval, slipstream_power_profile_name(power_profile));
 
     /* Create the QUIC context for the server */
     current_time = picoquic_current_time();
@@ -2694,13 +2684,27 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     param.is_client = 1;
     param.decode = client_decode;
     param.encode = client_encode;
-    param.delay_max = 1000000;
+    param.delay_max = power_profile == SLIPSTREAM_POWER_LOW_LATENCY ? 1000000 :
+        (power_profile == SLIPSTREAM_POWER_BATTERY_SAVING ? 10000000 : 5000000);
 
     picoquic_network_thread_ctx_t thread_ctx = {0};
     thread_ctx.quic = quic;
     thread_ctx.param = &param;
     thread_ctx.loop_callback = slipstream_client_sockloop_callback;
     thread_ctx.loop_callback_ctx = &client_ctx;
+
+    const slipstream_pollset_ops_t pollset_ops = {
+        .retain = slipstream_client_pollset_retain,
+        .release = slipstream_client_pollset_release,
+        .ready = slipstream_client_pollset_ready,
+    };
+    client_ctx.pollset = slipstream_pollset_create(&pollset_ops, &client_ctx);
+    if (client_ctx.pollset == NULL) {
+        fprintf(stderr, "Could not create shared TCP pollset\n");
+        close(client_ctx.listen_sock);
+        picoquic_free(quic);
+        return -1;
+    }
 
     /* Open the wake up pipe or event */
     picoquic_open_network_wake_up(&thread_ctx, &ret);
@@ -2727,6 +2731,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     slipstream_packet_loop(&thread_ctx);
     ret = thread_ctx.return_code;
     slipstream_client_report_metrics(&client_ctx);
+    slipstream_pollset_destroy(client_ctx.pollset);
 
     /* And finish. */
     fprintf(stderr, "Client exit, ret = %d\n", ret);

@@ -48,6 +48,7 @@ spcdns = extern / 'SPCDNS' / src
 common_sources = files(
   src / 'slipstream_cli.c',
   src / 'slipstream_sockloop.c',
+  src / 'slipstream_pollset.c',
   src / 'slipstream_utils.c',
   src / 'slipstream_inline_dots.c',
   lua_resty / 'base32.c',

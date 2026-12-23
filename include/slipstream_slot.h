@@ -1,6 +1,7 @@
 #ifndef SLIPSTREAM_SLOT
 #define SLIPSTREAM_SLOT
 
+#include <stdbool.h>
 #include "SPCDNS/src/dns.h"
 #include "picoquic.h"
 
@@ -14,6 +15,7 @@ typedef struct st_slot_t {
     uint16_t error;
     uint16_t response_payload_limit;
     int path_id;
+    bool dns_nodata;
 } slot_t;
 
 #endif // SLIPSTREAM_SLOT

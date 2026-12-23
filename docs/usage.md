@@ -68,13 +68,25 @@ still require a device-side run with Android battery statistics or Perfetto.
 
 ### Configuration of DNS records
 
-Assumming you own `test.com`, you should configure the DNS records such that your slipstream server is configured as the authoritative nameserver of that domain.
-For example, add a NS record for `test.com` pointing to `ns.test.com`.
-Then add an A record on `ns.test.com` pointing to your slipstream server IP.
+Keep the parent zone on authoritative DNS servers. Delegate only the tunnel
+subdomain to slipstream-server. For example, in the `example.net.` zone:
 
+```dns
+ns-tunnel  IN  A   192.0.2.20
+a          IN  NS  ns-tunnel.example.net.
 ```
-@   IN  NS  ns.test.com.
-ns  IN  A   x.x.x.x:yy ; # Address of slipstream server
+
+Replace the documentation IP with the server's public IP. Use `--domain a.example.net`
+on the server and client. The server needs UDP port 53; the A record contains only
+an address. The client continues to use its recursive resolver. Do not use the
+tunnel server as the authoritative server for the whole parent zone.
+
+To test the delegation with a strict QNAME-minimizing recursive BIND and no
+external network, run the following on Linux with user/network namespaces,
+BIND (`named`, `dig`), iproute2, OpenSSL, Python 3 and curl:
+
+```sh
+./scripts/test-dns-delegation.sh builddir-linux/slipstream-server builddir-linux/slipstream-client
 ```
 
 ### Direct connection

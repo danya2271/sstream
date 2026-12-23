@@ -289,7 +289,7 @@ ssize_t server_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
         response.ancount = 1;
         response.answers = (dns_answer_t *)&answer_txt;
     } else {
-        if (slot->error == RCODE_OKAY) {
+        if (slot->error == RCODE_OKAY && !slot->dns_nodata) {
             response.rcode = RCODE_NAME_ERROR;
         }
     }
@@ -340,16 +340,19 @@ static ssize_t slipstream_server_encoded_prefix_len(const char* qname) {
         q_end--;
     }
 
-    if (server_domain_suffix == NULL || q_end < server_domain_suffix_len + 2) {
+    if (server_domain_suffix == NULL || q_end < server_domain_suffix_len) {
         return -1;
     }
 
     const size_t suffix_start = q_end - server_domain_suffix_len;
-    if (suffix_start == 0 || qname[suffix_start - 1] != '.' ||
+    if ((suffix_start > 0 && qname[suffix_start - 1] != '.') ||
         strncasecmp(qname + suffix_start, server_domain_suffix, server_domain_suffix_len) != 0) {
         return -1;
     }
 
+    if (suffix_start == 0) {
+        return server_domain_wildcard ? -1 : 0;
+    }
     if (!server_domain_wildcard) {
         return (ssize_t)(suffix_start - 1);
     }
@@ -360,11 +363,11 @@ static ssize_t slipstream_server_encoded_prefix_len(const char* qname) {
         wildcard_start--;
     }
 
-    if (wildcard_start == 0 || wildcard_start == dot_before_suffix) {
+    if (wildcard_start == dot_before_suffix) {
         return -1;
     }
 
-    return (ssize_t)(wildcard_start - 1);
+    return wildcard_start == 0 ? 0 : (ssize_t)(wildcard_start - 1);
 }
 
 ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, struct sockaddr_storage *peer_addr, struct sockaddr_storage *local_addr) {
@@ -406,19 +409,25 @@ ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     }
 
     const dns_question_t *question = &query->questions[0];
-    if (question->type != RR_TXT) {
+    const ssize_t data_len = slipstream_server_encoded_prefix_len(question->name);
+    if (data_len < 0) {
+        slot->error = RCODE_NAME_ERROR;
+        return 0;
+    }
+    /* QNAME minimization probes the delegated zone and intermediate labels
+     * before asking for TXT. NXDOMAIN here cuts off the entire subtree. */
+    if (query->opcode == OP_QUERY && question->class == CLASS_IN &&
+        (question->type == RR_A || question->type == RR_AAAA || question->type == RR_NS)) {
+        slot->dns_nodata = true;
+        return 0;
+    }
+    if (question->type != RR_TXT || data_len == 0) {
         slot->error = RCODE_NAME_ERROR;
         return 0;
     }
     slot->response_payload_limit = slipstream_server_response_payload_limit(question->name);
     if (slot->response_payload_limit == 0) {
         slot->error = RCODE_SERVER_FAILURE;
-        return 0;
-    }
-
-    const ssize_t data_len = slipstream_server_encoded_prefix_len(question->name);
-    if (data_len <= 0) {
-        slot->error = RCODE_NAME_ERROR;
         return 0;
     }
 

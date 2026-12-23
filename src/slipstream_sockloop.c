@@ -74,6 +74,7 @@ static void slipstream_reset_slot(slot_t* slot) {
     /* dns_decode() initializes every object it exposes. Avoid clearing its
      * arena on every packet; only reset state consumed by this loop. */
     slot->error = RCODE_OKAY;
+    slot->dns_nodata = false;
     slot->peer_addr.ss_family = 0;
     slot->local_addr.ss_family = 0;
     slot->cnx = NULL;
@@ -177,7 +178,7 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
             }
 
             if (bytes_recv == 0) {
-                if (!param->is_client &&
+                if (!param->is_client && !slot->dns_nodata &&
                     (slot->error == RCODE_OKAY || slot->error == RCODE_FORMAT_ERROR)) {
                     nb_slots_written--;
                 }
@@ -222,9 +223,9 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
             struct sockaddr_storage peer_addr = {0};
             struct sockaddr_storage local_addr = {0};
             int if_index = param->dest_if;
-            if (slot->error == RCODE_OKAY) {
+            if (slot->error == RCODE_OKAY && !slot->dns_nodata) {
                 picoquic_connection_id_t log_cid;
-                int ret;
+                int ret = 0;
                 if (!param->is_client && slot->cnx) {
                     size_t response_buffer_size = send_buffer_size;
                     if (slot->response_payload_limit != 0 &&

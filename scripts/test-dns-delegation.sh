@@ -103,7 +103,25 @@ dig @127.0.0.1 a.example.net NS +norecurse +noall +authority +tries=1 +time=1 |
     grep -q 'ns-tunnel.example.net\.'
 
 for domain in 'a.example.net' '*.example.net'; do
-    "${node[@]}" "$server" --domain "$domain" --target-address 127.0.0.1:18888 \
+    listen=()
+    if [[ $domain == '*.example.net' ]]; then
+        # Like systemd-resolved on Ubuntu: keep both loopback sockets open.
+        "${node[@]}" python3 - <<'PY' &
+import pathlib, socket, select
+sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for sock, address in zip(sockets, ('127.0.0.53', '127.0.0.54')):
+    sock.bind((address, 53))
+pathlib.Path('stub.ready').touch()
+while True:
+    for sock in select.select(sockets, [], [])[0]:
+        data, peer = sock.recvfrom(1024)
+        sock.sendto(data, peer)
+PY
+        for ((i = 0; i < 50; i++)); do [[ -f stub.ready ]] && break; sleep .05; done
+        [[ -f stub.ready ]]
+        listen=(--dns-listen-ipv4 192.0.2.2)
+    fi
+    "${node[@]}" "$server" "${listen[@]}" --domain "$domain" --target-address 127.0.0.1:18888 \
         --cert "$PWD/cert" --key "$PWD/key" --mtu 850 >server.log 2>&1 &
     server_pid=$!
     result=
@@ -123,6 +141,17 @@ for domain in 'a.example.net' '*.example.net'; do
     client_pid=$!
     curl --max-time 8 --retry 4 --retry-connrefused --retry-max-time 12 \
         --noproxy '*' -sfS http://127.0.0.1:17000/probe | cmp public/probe -
+    if [[ -f stub.ready ]]; then
+        "${node[@]}" python3 - <<'PY'
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(1)
+    for address in ('127.0.0.53', '127.0.0.54'):
+        sock.sendto(b'stub', (address, 53))
+        assert sock.recvfrom(1024) == (b'stub', (address, 53))
+PY
+        echo 'PASS: both local UDP/53 stubs still respond'
+    fi
     kill "$client_pid" "$server_pid"
     wait "$client_pid" "$server_pid"
     echo "PASS: $domain through strict recursive DNS"

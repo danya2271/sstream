@@ -39,7 +39,8 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
                                slipstream_power_profile_t power_profile, bool metrics_enabled);
 
 int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const char* pem_cert, const char* pem_key,
-                               struct sockaddr_storage* target_address, const char* domain_name);
+                               struct sockaddr_storage* target_address, const char* domain_name,
+                               const char* listen_ipv4);
 
 #ifdef __cplusplus
 }

@@ -380,13 +380,29 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
 }
 
 void* slipstream_packet_loop(picoquic_network_thread_ctx_t* thread_ctx) {
+    return slipstream_packet_loop_bound(thread_ctx, NULL);
+}
+
+void* slipstream_packet_loop_bound(picoquic_network_thread_ctx_t* thread_ctx, const struct sockaddr_in* local) {
     const picoquic_packet_loop_param_t* param = thread_ctx->param;
     if (!param->do_not_use_gso && param->encode != NULL && !param->is_client) {
         DBG_FATAL_PRINTF("%s", "GSO disabled because encoding is enabled and server mode");
     }
 
     picoquic_socket_ctx_t s_ctx = {0};
-    if (picoquic_packet_loop_open_sockets(param->local_port,
+    if (local != NULL) {
+        // The default picoquic server helper always binds INADDR_ANY. Its
+        // unbound UDP helper sets up the same PKTINFO, ECN and PMTUD options.
+        s_ctx.af = AF_INET;
+        s_ctx.port = ntohs(local->sin_port);
+        s_ctx.fd = picoquic_open_client_socket(AF_INET);
+        if (s_ctx.fd == INVALID_SOCKET || bind(s_ctx.fd, (const struct sockaddr*)local, sizeof(*local)) != 0) {
+            perror("Cannot bind DNS IPv4 socket");
+            picoquic_packet_loop_close_socket(&s_ctx);
+            thread_ctx->return_code = PICOQUIC_ERROR_UNEXPECTED_ERROR;
+            return NULL;
+        }
+    } else if (picoquic_packet_loop_open_sockets(param->local_port,
         param->local_af, param->socket_buffer_size,
         0, param->do_not_use_gso, &s_ctx) <= 0) {
         thread_ctx->return_code = PICOQUIC_ERROR_UNEXPECTED_ERROR;

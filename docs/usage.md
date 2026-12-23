@@ -26,6 +26,12 @@ $ slipstream-server
   --domain=test.com
 ```
 
+By default the server listens on all IPv4 interfaces. If a local stub resolver
+already uses UDP/53 on loopback, set `--dns-listen-ipv4 192.0.2.2` to the
+server interface's local IPv4 address (the private address behind NAT). This
+option is incompatible with `--dns-listen-ipv6`. A failed bind will not fall
+back to another interface.
+
 The server reserves connection-table capacity for 1,024 tunnel clients by
 default. Deployments that need a different limit can set
 `SLIPSTREAM_MAX_CONNECTIONS` to a value from 1 through 65,535.

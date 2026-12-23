@@ -14,6 +14,7 @@ static void server_usage(const char* program) {
     printf("slipstream-server - A high-performance covert channel over DNS (server)\n\n"
            "Usage: %s [options]\n"
            "  -l, --dns-listen-port PORT       DNS listen port (default: 53)\n"
+           "      --dns-listen-ipv4 ADDRESS    Bind UDP only to this local IPv4 address\n"
            "  -m, --mtu BYTES                  Maximum tunnel MTU\n"
            "  -a, --target-address ADDRESS     Target address (default: 127.0.0.1:5201)\n"
            "  -c, --cert PATH                  Certificate (default: certs/cert.pem)\n"
@@ -45,6 +46,7 @@ int main(int argc, char** argv) {
     const char* key = "certs/key.pem";
     const char* domain = NULL;
     bool listen_ipv6 = false;
+    const char* listen_ipv4 = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char* value = NULL;
@@ -62,6 +64,9 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Server error: Invalid listen port\n");
                 return 1;
             }
+        } else if (slipstream_cli_match_option(argv[i], "dns-listen-ipv4", '\0', &value)) {
+            listen_ipv4 = required_value(argc, argv, &i, value, argv[i]);
+            if (listen_ipv4 == NULL) return 1;
         } else if (slipstream_cli_match_option(argv[i], "mtu", 'm', &value)) {
             value = required_value(argc, argv, &i, value, argv[i]);
             if (value == NULL || !slipstream_cli_parse_int(value, 1, INT_MAX, &mtu)) {
@@ -128,7 +133,7 @@ int main(int argc, char** argv) {
 
     const int exit_code = picoquic_slipstream_server(
         listen_port, listen_ipv6, mtu, cert, key,
-        &target_address, domain);
+        &target_address, domain, listen_ipv4);
 
 #ifdef _WINDOWS
     WSACleanup();

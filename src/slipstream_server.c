@@ -1014,9 +1014,19 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
 }
 
 int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const char* server_cert, const char* server_key,
-                               struct sockaddr_storage* target_address, const char* domain_name) {
+                               struct sockaddr_storage* target_address, const char* domain_name,
+                               const char* listen_ipv4) {
     int ret = 0;
     uint64_t current_time = 0;
+    struct sockaddr_in local = {0};
+    if (listen_ipv4 != NULL) {
+        if (listen_ipv6 || inet_pton(AF_INET, listen_ipv4, &local.sin_addr) != 1) {
+            fprintf(stderr, "--dns-listen-ipv4 requires a numeric IPv4 address and cannot be used with IPv6\n");
+            return -1;
+        }
+        local.sin_family = AF_INET;
+        local.sin_port = htons((uint16_t)server_port);
+    }
     slipstream_server_ctx_t default_context = {0};
     server_stream_logs_enabled = getenv("SLIPSTREAM_SERVER_STREAM_LOGS") != NULL;
     server_packed_queries_enabled = getenv("SLIPSTREAM_DISABLE_PACKED_QUERIES") == NULL;
@@ -1044,7 +1054,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     char upstream_text[NI_MAXHOST + NI_MAXSERV + 8];
     fprintf(stderr,
             "Server starting: listen=%s:%d domain=%s%s target=%s mtu-initial=%d mtu-max=%d connections=%u cid-len=%d pmtud=required packed-queries=%s cert=%s key=%s\n",
-            listen_ipv6 ? "[::]" : "0.0.0.0", server_port, domain_name,
+            listen_ipv4 != NULL ? listen_ipv4 : (listen_ipv6 ? "[::]" : "0.0.0.0"), server_port, domain_name,
             server_domain_wildcard ? " (wildcard one-label subdomains)" : "",
             slipstream_format_sockaddr(target_address, upstream_text, sizeof(upstream_text)),
             initial_mtu, mtu, max_connections, SLIPSTREAM_CONNECTION_ID_LEN,
@@ -1121,7 +1131,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
 #ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
 #endif
-    slipstream_packet_loop(&thread_ctx);
+    slipstream_packet_loop_bound(&thread_ctx, listen_ipv4 != NULL ? &local : NULL);
     ret = thread_ctx.return_code;
 
     slipstream_pollset_destroy(default_context.pollset);

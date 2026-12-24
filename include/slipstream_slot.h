@@ -14,7 +14,7 @@ typedef struct st_slot_t {
     picoquic_cnx_t* cnx;
     uint16_t error;
     uint16_t response_payload_limit;
-    int path_id;
+    uint64_t unique_path_id;
     bool dns_nodata;
 } slot_t;
 

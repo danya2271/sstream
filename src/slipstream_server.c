@@ -610,7 +610,24 @@ int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
             server_ctx = server_ctx->next_ctx;
         }
         break;
-    case picoquic_packet_loop_before_select:
+    case picoquic_packet_loop_before_select: {
+        /* DNS is request-driven: a cancelled handshake or vanished client
+         * never calls prepare_packet again. Reap only between packet batches. */
+        static uint64_t next_sweep = 0;
+        uint64_t now = picoquic_current_time();
+        if (now >= next_sweep) {
+            next_sweep = now + 1000000;
+            for (picoquic_cnx_t* c = picoquic_get_first_cnx(quic); c != NULL;) {
+                picoquic_cnx_t* next = picoquic_get_next_cnx(c);
+                uint64_t idle = c->idle_timeout;
+                if (idle < 60000000) idle = 60000000;
+                if (c->cnx_state == picoquic_state_disconnected ||
+                    (now > c->latest_receive_time && now - c->latest_receive_time > idle)) {
+                    picoquic_delete_cnx(c);
+                }
+                c = next;
+            }
+        }
         if (should_shutdown) {
             picoquic_cnx_t* cnx = picoquic_get_first_cnx(quic);
             bool has_unclosed = false;
@@ -629,6 +646,7 @@ int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
                 return -1;
             }
         }
+    }
     default:
         break;
     }
@@ -1084,6 +1102,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     picoquic_quic_t* quic = picoquic_create_and_configure(&config, slipstream_server_callback, &default_context, current_time, NULL);
     if (quic == NULL) return -1;
 
+    quic->default_tp.initial_max_path_id = SLIPSTREAM_MAX_RESOLVER_PATHS - 1;
     picoquic_set_cookie_mode(quic, 0);
     picoquic_set_default_priority(quic, 2);
 #ifdef BUILD_LOGLIB
@@ -1134,7 +1153,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     slipstream_packet_loop_bound(&thread_ctx, listen_ipv4 != NULL ? &local : NULL);
     ret = thread_ctx.return_code;
 
-    slipstream_pollset_destroy(default_context.pollset);
     picoquic_free(quic);
+    slipstream_pollset_destroy(default_context.pollset);
     return ret;
 }

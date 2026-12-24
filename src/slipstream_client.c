@@ -46,21 +46,16 @@ void client_sighandler(int signum) {
 
 #define SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US 20000
 #define SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US 160000
-#define SLIPSTREAM_RESOLVER_CONNECT_TIMEOUT_US 10000000
-#define SLIPSTREAM_RESOLVER_PROBE_INITIAL_DELAY_US 1000000
-#define SLIPSTREAM_RESOLVER_PROBE_MAX_DELAY_US 30000000
-#define SLIPSTREAM_RESOLVER_SELECTION_MIN_US 1000000
-#define SLIPSTREAM_RESOLVER_SELECTION_TIMEOUT_US 5000000
-#define SLIPSTREAM_RESOLVER_SELECTION_RTT_DELTA_US 1000
+#define RESOLVER_STAGGER_US 160000
+#define RESOLVER_SILENT_TIMEOUT_US 3000000
+#define RESOLVER_HANDSHAKE_TIMEOUT_US 10000000
+#define RESOLVER_RETRY_MAX_US 120000000
+#define RESOLVER_STALL_US 6000000
 #define SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN UINT64_MAX
 #define SLIPSTREAM_RESOLVER_HEALTH_MIN_SENT_DELTA 16
 #define SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE 200
-#define SLIPSTREAM_RESOLVER_UNHEALTHY_COOLDOWN_US 15000000
 #define SLIPSTREAM_RESOLVER_SWITCH_SCORE_MARGIN_US 250000
 #define SLIPSTREAM_RESOLVER_LOSS_SCORE_US_PER_PERMILLE 4000
-#define SLIPSTREAM_RESOLVER_CWIN_COLLAPSED_BYTES 1500
-#define SLIPSTREAM_RESOLVER_CWIN_COLLAPSE_PENALTY_US 500000
-#define SLIPSTREAM_RESOLVER_QUALITY_LOG_INTERVAL_US 2000000
 #define SLIPSTREAM_RESOLVER_MTU_MIN_BYTES 80
 #define SLIPSTREAM_RESOLVER_MTU_BAD_LOSS_PERMILLE 100
 #define SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE 250
@@ -71,11 +66,7 @@ void client_sighandler(int signum) {
 #define SLIPSTREAM_RESOLVER_MTU_GROW_STEP_BYTES 8
 #define SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW 5
 #define SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER 0x80
-#define SLIPSTREAM_RESOLVER_HEALTH_CHECK_INTERVAL_US 1000000
-#define SLIPSTREAM_RESOLVER_RESELECTION_INTERVAL_US 5000000
 #define SLIPSTREAM_RESOLVER_SAMPLE_STALE_US 12000000
-#define SLIPSTREAM_RESOLVER_FAILOVER_MIN_INTERVAL_US 8000000
-#define SLIPSTREAM_RESOLVER_ACTIVE_BAD_LOSS_PERMILLE 200
 #define SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS 3
 
 static socklen_t slipstream_sockaddr_len(const struct sockaddr_storage* addr) {
@@ -117,33 +108,36 @@ static const char* slipstream_client_event_name(picoquic_call_back_event_t event
     }
 }
 
-static void slipstream_client_log_path_event(picoquic_cnx_t* cnx, uint64_t unique_path_id, const char* event_name) {
-    struct sockaddr_storage peer_addr = {0};
-    struct sockaddr_storage local_addr = {0};
-    char peer_text[NI_MAXHOST + NI_MAXSERV + 8];
-    char local_text[NI_MAXHOST + NI_MAXSERV + 8];
-    picoquic_path_quality_t quality = {0};
+/* Only the event loop owns paths, TCP streams and racing connections. */
+typedef struct {
+    uint64_t id;
+    uint64_t rx_bytes;
+    uint64_t last_rx;
+    uint64_t rtt;
+    uint64_t sent;
+    uint64_t lost;
+    uint64_t loss_permille;
+    uint64_t cwin;
+    uint8_t bad_windows;
+    bool verified;
+} resolver_path_t;
 
-    if (picoquic_get_path_addr(cnx, unique_path_id, 2, &peer_addr) != 0) {
-        peer_addr.ss_family = 0;
-    }
-    if (picoquic_get_path_addr(cnx, unique_path_id, 1, &local_addr) != 0) {
-        local_addr.ss_family = 0;
-    }
-    (void)picoquic_get_path_quality(cnx, unique_path_id, &quality);
+typedef struct {
+    resolver_path_t path;
+    uint64_t retry_at;
+    uint64_t backoff;
+    size_t send_mtu;
+    uint64_t mtu_adjusted_at;
+    uint8_t mtu_good_windows;
+    bool attempted;
+    bool qualified;
+} resolver_t;
 
-    fprintf(stderr,
-            "Client resolver path %s: id=%llu peer=%s local=%s rtt=%.1fms sent=%llu lost=%llu cwin=%llu\n",
-            event_name,
-            (unsigned long long)unique_path_id,
-            peer_addr.ss_family == 0 ? "unknown" : slipstream_format_sockaddr(&peer_addr, peer_text, sizeof(peer_text)),
-            local_addr.ss_family == 0 ? "unknown" : slipstream_format_sockaddr(&local_addr, local_text, sizeof(local_text)),
-            (double)quality.rtt / 1000.0,
-            (unsigned long long)quality.sent,
-            (unsigned long long)quality.lost,
-            (unsigned long long)quality.cwin);
-}
-
+typedef struct {
+    picoquic_cnx_t* cnx;
+    size_t index;
+    uint64_t started;
+} resolver_attempt_t;
 
 typedef struct st_slipstream_client_stream_ctx_t {
     struct st_slipstream_client_stream_ctx_t* next_stream;
@@ -163,45 +157,27 @@ typedef struct st_slipstream_client_ctx_t {
     struct st_address_t* server_addresses;
     size_t server_address_count;
     bool ready;
-    bool closed;
     bool reconnect_pending;
+    bool packed_queries_enabled;
+    uint8_t control_match_pos;
     int listen_sock;
     size_t keep_alive_interval;
-    uint64_t reconnect_at;
-    uint64_t reconnect_delay;
+    resolver_t* resolvers;
+    resolver_attempt_t attempts[SLIPSTREAM_MAX_RESOLVER_PATHS];
     size_t active_resolver_index;
-    size_t next_resolver_index;
-    uint64_t connect_started_at;
-    uint64_t* resolver_probe_next_at;
-    uint64_t* resolver_probe_delay;
-    uint64_t* resolver_path_ids;
-    uint64_t* resolver_rtt_us;
-    uint64_t* resolver_sent;
-    uint64_t* resolver_lost;
-    uint64_t* resolver_last_sent;
-    uint64_t* resolver_last_lost;
-    uint64_t* resolver_loss_permille;
-    uint64_t* resolver_cwin;
-    uint64_t* resolver_sampled_at;
-    uint64_t* resolver_unhealthy_until;
-    uint64_t* resolver_quality_log_next_at;
-    size_t* resolver_send_mtu;
-    uint64_t* resolver_mtu_adjusted_at;
-    uint8_t* resolver_mtu_good_windows;
-    bool* resolver_rtt_ready;
-    uint8_t control_match_pos;
-    bool packed_queries_enabled;
-    bool resolver_paths_unavailable_logged;
-    bool resolver_selection_in_progress;
-    bool resolver_selection_done;
-    bool resolver_switch_pending;
-    bool resolver_failover_pending;
-    uint8_t active_resolver_bad_windows;
-    uint64_t resolver_health_next_at;
-    uint64_t resolver_reselection_next_at;
-    uint64_t resolver_failover_next_at;
-    uint64_t resolver_selection_started_at;
-    uint64_t resolver_selection_deadline_at;
+    size_t cursor;
+    size_t verified_count;
+    uint64_t next_launch;
+    uint64_t next_health;
+    uint64_t next_probe;
+    uint64_t next_selection;
+    uint64_t last_progress;
+    uint64_t demand_since;
+    uint64_t last_status;
+    size_t last_good;
+    pthread_mutex_t pending_lock;
+    int pending[64];
+    size_t pending_count;
     uint32_t active_poll_interval_us;
     uint32_t active_poll_interval_min_us;
     uint32_t active_poll_interval_max_us;
@@ -251,21 +227,21 @@ static void slipstream_client_apply_power_profile(slipstream_client_ctx_t* clien
     case SLIPSTREAM_POWER_LOW_LATENCY:
         client_ctx->active_poll_interval_min_us = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MIN_US;
         client_ctx->active_poll_interval_max_us = SLIPSTREAM_ACTIVE_POLL_INTERVAL_MAX_US;
-        client_ctx->resolver_health_interval_us = SLIPSTREAM_RESOLVER_HEALTH_CHECK_INTERVAL_US;
-        client_ctx->resolver_reselection_interval_us = SLIPSTREAM_RESOLVER_RESELECTION_INTERVAL_US;
+        client_ctx->resolver_health_interval_us = 1000000;
+        client_ctx->resolver_reselection_interval_us = 30000000;
         break;
     case SLIPSTREAM_POWER_BATTERY_SAVING:
         client_ctx->active_poll_interval_min_us = 250000;
         client_ctx->active_poll_interval_max_us = 5000000;
-        client_ctx->resolver_health_interval_us = 30000000;
+        client_ctx->resolver_health_interval_us = 10000000;
         client_ctx->resolver_reselection_interval_us = 120000000;
         break;
     case SLIPSTREAM_POWER_BALANCED:
     default:
         client_ctx->active_poll_interval_min_us = 50000;
         client_ctx->active_poll_interval_max_us = 1000000;
-        client_ctx->resolver_health_interval_us = 5000000;
-        client_ctx->resolver_reselection_interval_us = 30000000;
+        client_ctx->resolver_health_interval_us = 3000000;
+        client_ctx->resolver_reselection_interval_us = 60000000;
         break;
     }
     client_ctx->active_poll_interval_us = client_ctx->active_poll_interval_min_us;
@@ -349,27 +325,15 @@ static void slipstream_client_apply_resolver_mtu(slipstream_client_ctx_t* client
                                                  size_t resolver_index,
                                                  uint64_t unique_path_id,
                                                  const char* reason);
-static void slipstream_client_apply_resolver_path_priorities(slipstream_client_ctx_t* client_ctx,
-                                                             size_t preferred_resolver_index);
 static size_t slipstream_client_clamp_adaptive_mtu(size_t mtu);
 static size_t slipstream_client_find_resolver_by_path_id(slipstream_client_ctx_t* client_ctx,
                                                          picoquic_cnx_t* cnx,
                                                          uint64_t unique_path_id);
 
-static size_t slipstream_client_next_resolver_index(const slipstream_client_ctx_t* client_ctx, size_t resolver_index) {
-    if (client_ctx->server_address_count == 0) {
-        return 0;
-    }
-    resolver_index++;
-    if (resolver_index >= client_ctx->server_address_count) {
-        resolver_index = 0;
-    }
-    return resolver_index;
-}
-
 static void slipstream_client_advertise_response_mtu(picoquic_quic_t* quic) {
     picoquic_tp_t tp = *picoquic_get_default_tp(quic);
     tp.max_packet_size = client_response_mtu_max;
+    tp.initial_max_path_id = SLIPSTREAM_MAX_RESOLVER_PATHS - 1;
     (void)picoquic_set_default_tp(quic, &tp);
 }
 
@@ -403,14 +367,14 @@ static void slipstream_client_enable_packed_queries(picoquic_cnx_t* cnx, slipstr
     picoquic_quic_t* quic = picoquic_get_quic_ctx(cnx);
     slipstream_client_set_query_mtu(quic, client_packed_query_payload_budget);
 
-    if (client_ctx->resolver_send_mtu != NULL) {
+    if (client_ctx->resolvers != NULL) {
         for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-            if (client_ctx->resolver_send_mtu[i] == 0 ||
-                client_ctx->resolver_send_mtu[i] >= old_query_payload_budget) {
-                client_ctx->resolver_send_mtu[i] = client_query_payload_budget;
+            if (client_ctx->resolvers[i].send_mtu == 0 ||
+                client_ctx->resolvers[i].send_mtu >= old_query_payload_budget) {
+                client_ctx->resolvers[i].send_mtu = client_query_payload_budget;
             } else {
-                client_ctx->resolver_send_mtu[i] =
-                    slipstream_client_clamp_adaptive_mtu(client_ctx->resolver_send_mtu[i]);
+                client_ctx->resolvers[i].send_mtu =
+                    slipstream_client_clamp_adaptive_mtu(client_ctx->resolvers[i].send_mtu);
             }
         }
     }
@@ -788,99 +752,6 @@ static void slipstream_client_free_stream_ctx(slipstream_client_ctx_t* client_ct
     slipstream_client_stream_release(stream_ctx);
 }
 
-static void slipstream_client_free_context(slipstream_client_ctx_t* client_ctx) {
-    slipstream_client_stream_ctx_t* stream_ctx;
-
-    /* Delete any remaining stream context */
-    while ((stream_ctx = client_ctx->first_stream) != NULL) {
-        slipstream_client_free_stream_ctx(client_ctx, stream_ctx);
-    }
-
-    client_ctx->closed = true;
-}
-
-static void slipstream_client_reset_paths(slipstream_client_ctx_t* client_ctx) {
-    client_ctx->resolver_paths_unavailable_logged = false;
-    client_ctx->resolver_selection_in_progress = false;
-    client_ctx->resolver_selection_done = false;
-    client_ctx->resolver_switch_pending = false;
-    client_ctx->resolver_failover_pending = false;
-    client_ctx->active_resolver_bad_windows = 0;
-    client_ctx->resolver_health_next_at = 0;
-    client_ctx->resolver_reselection_next_at = 0;
-    client_ctx->resolver_selection_started_at = 0;
-    client_ctx->resolver_selection_deadline_at = 0;
-    for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-        client_ctx->server_addresses[i].added = false;
-        if (client_ctx->resolver_probe_next_at != NULL) {
-            client_ctx->resolver_probe_next_at[i] = 0;
-        }
-        if (client_ctx->resolver_probe_delay != NULL) {
-            client_ctx->resolver_probe_delay[i] = 0;
-        }
-        if (client_ctx->resolver_path_ids != NULL) {
-            client_ctx->resolver_path_ids[i] = SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN;
-        }
-        if (client_ctx->resolver_rtt_us != NULL) {
-            client_ctx->resolver_rtt_us[i] = 0;
-        }
-        if (client_ctx->resolver_sent != NULL) {
-            client_ctx->resolver_sent[i] = 0;
-        }
-        if (client_ctx->resolver_lost != NULL) {
-            client_ctx->resolver_lost[i] = 0;
-        }
-        if (client_ctx->resolver_last_sent != NULL) {
-            client_ctx->resolver_last_sent[i] = 0;
-        }
-        if (client_ctx->resolver_last_lost != NULL) {
-            client_ctx->resolver_last_lost[i] = 0;
-        }
-        if (client_ctx->resolver_loss_permille != NULL) {
-            client_ctx->resolver_loss_permille[i] = 0;
-        }
-        if (client_ctx->resolver_cwin != NULL) {
-            client_ctx->resolver_cwin[i] = 0;
-        }
-        if (client_ctx->resolver_sampled_at != NULL) {
-            client_ctx->resolver_sampled_at[i] = 0;
-        }
-        if (client_ctx->resolver_quality_log_next_at != NULL) {
-            client_ctx->resolver_quality_log_next_at[i] = 0;
-        }
-        if (client_ctx->resolver_send_mtu != NULL) {
-            if (client_ctx->resolver_send_mtu[i] == 0) {
-                client_ctx->resolver_send_mtu[i] = client_query_payload_budget;
-            } else {
-                client_ctx->resolver_send_mtu[i] =
-                    slipstream_client_clamp_adaptive_mtu(client_ctx->resolver_send_mtu[i]);
-            }
-        }
-        if (client_ctx->resolver_mtu_good_windows != NULL) {
-            client_ctx->resolver_mtu_good_windows[i] = 0;
-        }
-        if (client_ctx->resolver_rtt_ready != NULL) {
-            client_ctx->resolver_rtt_ready[i] = false;
-        }
-    }
-}
-
-static void slipstream_client_schedule_reconnect(slipstream_client_ctx_t* client_ctx, uint64_t current_time) {
-    if (client_ctx->reconnect_delay == 0) {
-        client_ctx->reconnect_delay = 1000000;
-    }
-    const uint64_t delay = client_ctx->reconnect_delay;
-    client_ctx->reconnect_pending = true;
-    client_ctx->reconnect_at = current_time + delay;
-    fprintf(stderr, "Client reconnect scheduled in %.1f seconds\n", (double)delay / 1000000.0);
-    if (client_ctx->reconnect_delay < 30000000) {
-        client_ctx->reconnect_delay *= 2;
-        if (client_ctx->reconnect_delay > 30000000) {
-            client_ctx->reconnect_delay = 30000000;
-        }
-    }
-}
-
 static void slipstream_client_schedule_active_poll(slipstream_client_ctx_t* client_ctx, uint64_t current_time) {
     if (!client_ctx->ready || client_ctx->cnx == NULL || client_ctx->first_stream == NULL) {
         if (client_ctx->cnx != NULL) {
@@ -900,59 +771,9 @@ static void slipstream_client_schedule_active_poll(slipstream_client_ctx_t* clie
     }
 }
 
-static void slipstream_client_record_resolver_path_id(slipstream_client_ctx_t* client_ctx,
-                                                      size_t resolver_index,
-                                                      uint64_t unique_path_id) {
-    if (client_ctx->resolver_path_ids == NULL || resolver_index >= client_ctx->server_address_count) {
-        return;
-    }
-
-    if (client_ctx->resolver_path_ids[resolver_index] != unique_path_id) {
-        client_ctx->resolver_path_ids[resolver_index] = unique_path_id;
-        if (client_ctx->resolver_rtt_us != NULL) {
-            client_ctx->resolver_rtt_us[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_sent != NULL) {
-            client_ctx->resolver_sent[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_lost != NULL) {
-            client_ctx->resolver_lost[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_last_sent != NULL) {
-            client_ctx->resolver_last_sent[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_last_lost != NULL) {
-            client_ctx->resolver_last_lost[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_loss_permille != NULL) {
-            client_ctx->resolver_loss_permille[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_cwin != NULL) {
-            client_ctx->resolver_cwin[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_sampled_at != NULL) {
-            client_ctx->resolver_sampled_at[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_mtu_good_windows != NULL) {
-            client_ctx->resolver_mtu_good_windows[resolver_index] = 0;
-        }
-        if (client_ctx->resolver_rtt_ready != NULL) {
-            client_ctx->resolver_rtt_ready[resolver_index] = false;
-        }
-    }
-}
-
 static size_t slipstream_client_find_resolver_by_path_id(slipstream_client_ctx_t* client_ctx,
                                                          picoquic_cnx_t* cnx,
                                                          uint64_t unique_path_id) {
-    if (client_ctx->resolver_path_ids != NULL) {
-        for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-            if (client_ctx->resolver_path_ids[i] == unique_path_id) {
-                return i;
-            }
-        }
-    }
-
     if (cnx != NULL) {
         struct sockaddr_storage peer_addr = {0};
         if (picoquic_get_path_addr(cnx, unique_path_id, 2, &peer_addr) == 0) {
@@ -966,68 +787,6 @@ static size_t slipstream_client_find_resolver_by_path_id(slipstream_client_ctx_t
     }
 
     return SIZE_MAX;
-}
-
-static uint64_t slipstream_client_latency_from_quality(const picoquic_path_quality_t* quality) {
-    if (quality->rtt_sample != 0) {
-        return quality->rtt_sample;
-    }
-    if (quality->rtt != 0) {
-        return quality->rtt;
-    }
-    if (quality->rtt_min != 0) {
-        return quality->rtt_min;
-    }
-    return 0;
-}
-
-static uint32_t slipstream_client_loss_permille(uint64_t lost_delta, uint64_t sent_delta) {
-    if (sent_delta == 0) {
-        return 0;
-    }
-    uint64_t permille = (lost_delta * 1000) / sent_delta;
-    return permille > 1000 ? 1000 : (uint32_t)permille;
-}
-
-static bool slipstream_client_resolver_in_cooldown(const slipstream_client_ctx_t* client_ctx,
-                                                   size_t resolver_index,
-                                                   uint64_t current_time) {
-    return client_ctx->resolver_unhealthy_until != NULL &&
-        resolver_index < client_ctx->server_address_count &&
-        current_time < client_ctx->resolver_unhealthy_until[resolver_index];
-}
-
-static uint64_t slipstream_client_resolver_score(const slipstream_client_ctx_t* client_ctx,
-                                                 size_t resolver_index,
-                                                 uint64_t current_time,
-                                                 bool ignore_cooldown) {
-    if (client_ctx->resolver_rtt_ready == NULL || client_ctx->resolver_rtt_us == NULL ||
-        resolver_index >= client_ctx->server_address_count ||
-        !client_ctx->resolver_rtt_ready[resolver_index]) {
-        return UINT64_MAX;
-    }
-    if (client_ctx->resolver_sampled_at != NULL &&
-        (client_ctx->resolver_sampled_at[resolver_index] == 0 ||
-         current_time - client_ctx->resolver_sampled_at[resolver_index] > SLIPSTREAM_RESOLVER_SAMPLE_STALE_US)) {
-        return UINT64_MAX;
-    }
-
-    uint64_t score = client_ctx->resolver_rtt_us[resolver_index];
-    if (!ignore_cooldown &&
-        slipstream_client_resolver_in_cooldown(client_ctx, resolver_index, current_time)) {
-        score += SLIPSTREAM_RESOLVER_UNHEALTHY_COOLDOWN_US;
-    }
-    if (client_ctx->resolver_loss_permille != NULL) {
-        score += client_ctx->resolver_loss_permille[resolver_index] *
-            SLIPSTREAM_RESOLVER_LOSS_SCORE_US_PER_PERMILLE;
-    }
-    if (client_ctx->resolver_cwin != NULL &&
-        client_ctx->resolver_cwin[resolver_index] > 0 &&
-        client_ctx->resolver_cwin[resolver_index] <= SLIPSTREAM_RESOLVER_CWIN_COLLAPSED_BYTES) {
-        score += SLIPSTREAM_RESOLVER_CWIN_COLLAPSE_PENALTY_US;
-    }
-
-    return score;
 }
 
 static size_t slipstream_client_adaptive_mtu_floor(void) {
@@ -1082,7 +841,7 @@ static void slipstream_client_apply_resolver_mtu(slipstream_client_ctx_t* client
                                                  size_t resolver_index,
                                                  uint64_t unique_path_id,
                                                  const char* reason) {
-    if (client_ctx->cnx == NULL || client_ctx->resolver_send_mtu == NULL ||
+    if (client_ctx->cnx == NULL || client_ctx->resolvers == NULL ||
         resolver_index >= client_ctx->server_address_count ||
         unique_path_id == SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN) {
         return;
@@ -1095,7 +854,7 @@ static void slipstream_client_apply_resolver_mtu(slipstream_client_ctx_t* client
     }
 
     picoquic_path_t* path = client_ctx->cnx->path[path_index];
-    size_t target_mtu = slipstream_client_clamp_adaptive_mtu(client_ctx->resolver_send_mtu[resolver_index]);
+    size_t target_mtu = slipstream_client_clamp_adaptive_mtu(client_ctx->resolvers[resolver_index].send_mtu);
     if (target_mtu == 0 || path->send_mtu == target_mtu) {
         return;
     }
@@ -1103,10 +862,8 @@ static void slipstream_client_apply_resolver_mtu(slipstream_client_ctx_t* client
     char resolver_text[NI_MAXHOST + NI_MAXSERV + 8];
     size_t old_mtu = path->send_mtu;
     slipstream_client_set_path_mtu(path, target_mtu);
-    uint64_t loss_permille = client_ctx->resolver_loss_permille == NULL ? 0 :
-        client_ctx->resolver_loss_permille[resolver_index];
-    uint64_t cwin = client_ctx->resolver_cwin == NULL ? 0 :
-        client_ctx->resolver_cwin[resolver_index];
+    uint64_t loss_permille = client_ctx->resolvers[resolver_index].path.loss_permille;
+    uint64_t cwin = client_ctx->resolvers[resolver_index].path.cwin;
     fprintf(stderr,
             "Client resolver MTU %s: index=%zu/%zu resolver=%s path=%llu old=%zu new=%zu loss=%.1f%% cwin=%llu\n",
             reason,
@@ -1119,40 +876,15 @@ static void slipstream_client_apply_resolver_mtu(slipstream_client_ctx_t* client
             (unsigned long long)cwin);
 }
 
-static void slipstream_client_apply_resolver_connect_mtu(slipstream_client_ctx_t* client_ctx,
-                                                         size_t resolver_index) {
-    if (client_ctx->cnx == NULL || client_ctx->resolver_send_mtu == NULL ||
-        resolver_index >= client_ctx->server_address_count ||
-        client_ctx->cnx->path[0] == NULL) {
-        return;
-    }
-
-    picoquic_path_t* path = client_ctx->cnx->path[0];
-    size_t target_mtu = slipstream_client_clamp_connect_mtu(client_ctx->resolver_send_mtu[resolver_index]);
-    if (target_mtu == 0 || path->send_mtu == target_mtu) {
-        return;
-    }
-
-    char resolver_text[NI_MAXHOST + NI_MAXSERV + 8];
-    size_t old_mtu = path->send_mtu;
-    slipstream_client_set_path_mtu(path, target_mtu);
-    fprintf(stderr,
-            "Client resolver connect MTU applied: index=%zu/%zu resolver=%s old=%zu new=%zu\n",
-            resolver_index + 1, client_ctx->server_address_count,
-            slipstream_format_sockaddr(&client_ctx->server_addresses[resolver_index].server_address,
-                                       resolver_text, sizeof(resolver_text)),
-            old_mtu, target_mtu);
-}
-
 static void slipstream_client_note_resolver_connect_timeout(slipstream_client_ctx_t* client_ctx,
                                                             size_t resolver_index,
                                                             uint64_t current_time) {
-    if (client_ctx->resolver_send_mtu == NULL ||
+    if (client_ctx->resolvers == NULL ||
         resolver_index >= client_ctx->server_address_count) {
         return;
     }
 
-    size_t current_mtu = client_ctx->resolver_send_mtu[resolver_index];
+    size_t current_mtu = client_ctx->resolvers[resolver_index].send_mtu;
     if (current_mtu == 0) {
         current_mtu = client_query_payload_budget;
     }
@@ -1172,9 +904,9 @@ static void slipstream_client_note_resolver_connect_timeout(slipstream_client_ct
         next_mtu = floor;
     }
 
-    client_ctx->resolver_send_mtu[resolver_index] = next_mtu;
-    if (client_ctx->resolver_mtu_adjusted_at != NULL) {
-        client_ctx->resolver_mtu_adjusted_at[resolver_index] = current_time;
+    client_ctx->resolvers[resolver_index].send_mtu = next_mtu;
+    if (client_ctx->resolvers != NULL) {
+        client_ctx->resolvers[resolver_index].mtu_adjusted_at = current_time;
     }
 
     char resolver_text[NI_MAXHOST + NI_MAXSERV + 8];
@@ -1190,38 +922,30 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
                                                        size_t resolver_index,
                                                        uint64_t unique_path_id,
                                                        uint64_t current_time) {
-    if (client_ctx->resolver_send_mtu == NULL || client_ctx->resolver_mtu_adjusted_at == NULL ||
-        client_ctx->resolver_mtu_good_windows == NULL ||
-        client_ctx->resolver_loss_permille == NULL ||
-        resolver_index >= client_ctx->server_address_count) {
-        return;
-    }
-
-    size_t current_mtu = client_ctx->resolver_send_mtu[resolver_index];
+    size_t current_mtu = client_ctx->resolvers[resolver_index].send_mtu;
     if (current_mtu == 0) {
         current_mtu = client_query_payload_budget;
     }
     current_mtu = slipstream_client_clamp_adaptive_mtu(current_mtu);
-    client_ctx->resolver_send_mtu[resolver_index] = current_mtu;
+    client_ctx->resolvers[resolver_index].send_mtu = current_mtu;
 
-    uint64_t loss_permille = client_ctx->resolver_loss_permille[resolver_index];
-    bool cwin_collapsed = client_ctx->resolver_cwin != NULL &&
-        client_ctx->resolver_cwin[resolver_index] > 0 &&
-        client_ctx->resolver_cwin[resolver_index] <= SLIPSTREAM_RESOLVER_CWIN_COLLAPSED_BYTES;
+    uint64_t loss_permille = client_ctx->resolvers[resolver_index].path.loss_permille;
+    bool cwin_collapsed = client_ctx->resolvers[resolver_index].path.cwin > 0 &&
+        client_ctx->resolvers[resolver_index].path.cwin <= 2 * current_mtu;
     bool bad_window = loss_permille >= SLIPSTREAM_RESOLVER_MTU_BAD_LOSS_PERMILLE ||
         (cwin_collapsed && loss_permille > 0);
 
     if (bad_window) {
         const bool sharp_loss = loss_permille >= SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE ||
             cwin_collapsed;
-        if (!sharp_loss && client_ctx->resolver_mtu_good_windows[resolver_index] !=
+        if (!sharp_loss && client_ctx->resolvers[resolver_index].mtu_good_windows !=
             SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER) {
-            client_ctx->resolver_mtu_good_windows[resolver_index] =
+            client_ctx->resolvers[resolver_index].mtu_good_windows =
                 SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER;
             return;
         }
 
-        uint64_t last_adjusted = client_ctx->resolver_mtu_adjusted_at[resolver_index];
+        uint64_t last_adjusted = client_ctx->resolvers[resolver_index].mtu_adjusted_at;
         if (last_adjusted != 0 &&
             current_time - last_adjusted < SLIPSTREAM_RESOLVER_MTU_BACKOFF_INTERVAL_US) {
             return;
@@ -1236,31 +960,26 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
             if (next_mtu < floor) {
                 next_mtu = floor;
             }
-            client_ctx->resolver_send_mtu[resolver_index] = next_mtu;
-            client_ctx->resolver_mtu_adjusted_at[resolver_index] = current_time;
-            client_ctx->resolver_mtu_good_windows[resolver_index] = 0;
-            if (client_ctx->resolver_unhealthy_until != NULL &&
-                loss_permille >= SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE) {
-                client_ctx->resolver_unhealthy_until[resolver_index] =
-                    current_time + SLIPSTREAM_RESOLVER_UNHEALTHY_COOLDOWN_US;
-            }
+            client_ctx->resolvers[resolver_index].send_mtu = next_mtu;
+            client_ctx->resolvers[resolver_index].mtu_adjusted_at = current_time;
+            client_ctx->resolvers[resolver_index].mtu_good_windows = 0;
             slipstream_client_apply_resolver_mtu(client_ctx, resolver_index, unique_path_id, "reduced");
         }
         return;
     }
 
     if (loss_permille <= SLIPSTREAM_RESOLVER_MTU_RECOVERY_LOSS_PERMILLE && !cwin_collapsed) {
-        if (client_ctx->resolver_mtu_good_windows[resolver_index] ==
+        if (client_ctx->resolvers[resolver_index].mtu_good_windows ==
             SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER) {
-            client_ctx->resolver_mtu_good_windows[resolver_index] = 0;
+            client_ctx->resolvers[resolver_index].mtu_good_windows = 0;
         }
-        if (client_ctx->resolver_mtu_good_windows[resolver_index] < UINT8_MAX) {
-            client_ctx->resolver_mtu_good_windows[resolver_index]++;
+        if (client_ctx->resolvers[resolver_index].mtu_good_windows < UINT8_MAX) {
+            client_ctx->resolvers[resolver_index].mtu_good_windows++;
         }
-        if (client_ctx->resolver_mtu_good_windows[resolver_index] >=
+        if (client_ctx->resolvers[resolver_index].mtu_good_windows >=
             SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW &&
             current_mtu < client_query_payload_budget) {
-            uint64_t last_adjusted = client_ctx->resolver_mtu_adjusted_at[resolver_index];
+            uint64_t last_adjusted = client_ctx->resolvers[resolver_index].mtu_adjusted_at;
             if (last_adjusted != 0 &&
                 current_time - last_adjusted < SLIPSTREAM_RESOLVER_MTU_GROW_INTERVAL_US) {
                 return;
@@ -1269,656 +988,333 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
             if (next_mtu > client_query_payload_budget) {
                 next_mtu = client_query_payload_budget;
             }
-            client_ctx->resolver_send_mtu[resolver_index] = next_mtu;
-            client_ctx->resolver_mtu_adjusted_at[resolver_index] = current_time;
-            client_ctx->resolver_mtu_good_windows[resolver_index] = 0;
+            client_ctx->resolvers[resolver_index].send_mtu = next_mtu;
+            client_ctx->resolvers[resolver_index].mtu_adjusted_at = current_time;
+            client_ctx->resolvers[resolver_index].mtu_good_windows = 0;
             slipstream_client_apply_resolver_mtu(client_ctx, resolver_index, unique_path_id, "raised");
         }
     } else {
-        client_ctx->resolver_mtu_good_windows[resolver_index] = 0;
+        client_ctx->resolvers[resolver_index].mtu_good_windows = 0;
     }
 }
 
-static bool slipstream_client_sample_resolver_latency(slipstream_client_ctx_t* client_ctx,
-                                                      size_t resolver_index,
-                                                      uint64_t unique_path_id) {
-    if (client_ctx->cnx == NULL || client_ctx->resolver_rtt_us == NULL ||
-        client_ctx->resolver_rtt_ready == NULL ||
-        resolver_index >= client_ctx->server_address_count ||
-        unique_path_id == SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN) {
-        return false;
-    }
+/* QUIC callbacks can run inside a batch of packets. Only release connections
+ * before the next select, never from a callback or while slots refer to them. */
+static void discard_connection(picoquic_cnx_t* cnx) {
+    picoquic_enable_path_callbacks(cnx, 0);
+    picoquic_set_callback(cnx, NULL, NULL);
+    picoquic_delete_cnx(cnx);
+}
 
-    uint64_t current_time = picoquic_current_time();
-    picoquic_path_quality_t quality = {0};
-    if (picoquic_get_path_quality(client_ctx->cnx, unique_path_id, &quality) != 0) {
-        return false;
-    }
+static uint64_t elapsed(uint64_t now, uint64_t then) {
+    return now > then ? now - then : 0;
+}
 
-    uint64_t latency = slipstream_client_latency_from_quality(&quality);
-    if (latency == 0) {
-        return false;
-    }
+static void penalize(resolver_t* resolver, uint64_t now) {
+    resolver->backoff = resolver->backoff == 0 ? 15000000 :
+        MIN(resolver->backoff * 2, RESOLVER_RETRY_MAX_US);
+    resolver->retry_at = now + resolver->backoff;
+}
 
-    uint64_t previous_sent = client_ctx->resolver_sent == NULL ? 0 : client_ctx->resolver_sent[resolver_index];
-    uint64_t previous_lost = client_ctx->resolver_lost == NULL ? 0 : client_ctx->resolver_lost[resolver_index];
-    bool first_sample = !client_ctx->resolver_rtt_ready[resolver_index];
-    bool active_resolver = resolver_index == client_ctx->active_resolver_index;
-    bool fresh_observation = first_sample || active_resolver ||
-        quality.sent != previous_sent || quality.lost != previous_lost;
+static void report_status(slipstream_client_ctx_t* ctx, uint64_t now) {
+    resolver_path_t* path = &ctx->resolvers[ctx->active_resolver_index].path;
+    fprintf(stderr, "SSTREAM ready index=%zu rtt_ms=%llu verified=%zu total=%zu\n",
+            ctx->active_resolver_index + 1, (unsigned long long)((path->rtt + 999) / 1000),
+            ctx->verified_count, ctx->server_address_count);
+    ctx->last_status = now;
+}
 
-    bool sample_ready = client_ctx->resolver_rtt_ready[resolver_index];
-    if (fresh_observation) {
-        if (first_sample || client_ctx->resolver_rtt_us[resolver_index] == 0) {
-            client_ctx->resolver_rtt_us[resolver_index] = latency;
-        } else {
-            client_ctx->resolver_rtt_us[resolver_index] =
-                (client_ctx->resolver_rtt_us[resolver_index] * 3 + latency) / 4;
+static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
+    if (ctx->cnx != NULL) {
+        /* QUIC streams cannot be replayed into another connection. Never drop
+         * local sockets which have not yet been assigned a stream, though. */
+        slipstream_client_stream_ctx_t* stream = ctx->first_stream;
+        while (stream != NULL) {
+            slipstream_client_stream_ctx_t* next = stream->next_stream;
+            if (stream->stream_id != UINT64_MAX) slipstream_client_free_stream_ctx(ctx, stream);
+            stream = next;
         }
-        if (client_ctx->resolver_sampled_at != NULL) {
-            client_ctx->resolver_sampled_at[resolver_index] = current_time;
+        discard_connection(ctx->cnx);
+        ctx->cnx = NULL;
+    }
+    ctx->ready = false;
+    ctx->reconnect_pending = false;
+    ctx->energy_policy_sent = false;
+    ctx->next_launch = now;
+    ctx->verified_count = 0;
+    ctx->demand_since = 0;
+    slipstream_client_use_legacy_queries(ctx);
+    for (size_t i = 0; i < ctx->server_address_count; ++i) {
+        resolver_t* resolver = &ctx->resolvers[i];
+        resolver->attempted = false;
+        resolver->qualified = false;
+        resolver->path = (resolver_path_t){ .id = SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN };
+        resolver->mtu_good_windows = 0;
+        resolver->send_mtu = slipstream_client_clamp_connect_mtu(resolver->send_mtu);
+    }
+    if (ctx->last_good < ctx->server_address_count && ctx->resolvers[ctx->last_good].retry_at <= now)
+        ctx->cursor = ctx->last_good;
+    fprintf(stderr, "SSTREAM searching total=%zu\n", ctx->server_address_count);
+}
+
+static void clear_attempt(resolver_attempt_t* slot) {
+    discard_connection(slot->cnx);
+    *slot = (resolver_attempt_t){0};
+}
+
+static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, uint64_t now) {
+    const size_t limit = MIN(ctx->server_address_count,
+        ctx->energy_saving_multipath ? 2u : SLIPSTREAM_MAX_RESOLVER_PATHS);
+    resolver_attempt_t* empty = NULL;
+    size_t busy = 0;
+    for (size_t i = 0; i < limit; ++i) {
+        resolver_attempt_t* slot = &ctx->attempts[i];
+        if (slot->cnx != NULL && ctx->ready && slot->cnx->cnx_state == picoquic_state_ready) {
+            ctx->resolvers[slot->index].qualified = true;
+            clear_attempt(slot);
+            ctx->next_probe = now;
         }
-        sample_ready = true;
-    } else if (client_ctx->resolver_sampled_at != NULL &&
-        client_ctx->resolver_sampled_at[resolver_index] != 0 &&
-        current_time - client_ctx->resolver_sampled_at[resolver_index] > SLIPSTREAM_RESOLVER_SAMPLE_STALE_US) {
-        sample_ready = false;
-    }
-
-    client_ctx->resolver_rtt_ready[resolver_index] = sample_ready;
-
-    if (client_ctx->resolver_sent != NULL) {
-        client_ctx->resolver_sent[resolver_index] = quality.sent;
-    }
-    if (client_ctx->resolver_lost != NULL) {
-        client_ctx->resolver_lost[resolver_index] = quality.lost;
-    }
-    if (client_ctx->resolver_cwin != NULL) {
-        client_ctx->resolver_cwin[resolver_index] = quality.cwin;
-    }
-
-    bool loss_window_updated = false;
-    if (client_ctx->resolver_last_sent != NULL && client_ctx->resolver_last_lost != NULL &&
-        client_ctx->resolver_loss_permille != NULL) {
-        uint64_t last_sent = client_ctx->resolver_last_sent[resolver_index];
-        uint64_t last_lost = client_ctx->resolver_last_lost[resolver_index];
-        if (quality.sent >= last_sent && quality.lost >= last_lost) {
-            uint64_t sent_delta = quality.sent - last_sent;
-            uint64_t lost_delta = quality.lost - last_lost;
-            if (sent_delta >= SLIPSTREAM_RESOLVER_HEALTH_MIN_SENT_DELTA) {
-                client_ctx->resolver_loss_permille[resolver_index] =
-                    slipstream_client_loss_permille(lost_delta, sent_delta);
-                loss_window_updated = true;
+        if (slot->cnx != NULL) {
+            /* Give slow but responding DNS paths the full handshake timeout. */
+            uint64_t timeout = slot->cnx->cnx_state >= picoquic_state_client_handshake_start ||
+                ctx->server_address_count == 1 ? RESOLVER_HANDSHAKE_TIMEOUT_US : RESOLVER_SILENT_TIMEOUT_US;
+            if (slot->cnx->cnx_state >= picoquic_state_disconnecting || elapsed(now, slot->started) >= timeout) {
+                fprintf(stderr, "SSTREAM failed index=%zu\n", slot->index + 1);
+                if (!ctx->ready) slipstream_client_note_resolver_connect_timeout(ctx, slot->index, now);
+                penalize(&ctx->resolvers[slot->index], now);
+                clear_attempt(slot);
             }
         }
-        client_ctx->resolver_last_sent[resolver_index] = quality.sent;
-        client_ctx->resolver_last_lost[resolver_index] = quality.lost;
+        if (slot->cnx != NULL) busy++;
+        else if (empty == NULL) empty = slot;
     }
-
-    if (loss_window_updated) {
-        slipstream_client_maybe_adapt_resolver_mtu(client_ctx, resolver_index, unique_path_id, current_time);
+    if (ctx->ready) {
+        /* Independent, bounded QUIC handshakes screen unknown DNS servers.
+         * Never churn PATH_CHALLENGE / CID state on the live tunnel just
+         * because a long list contains many black holes. */
+        size_t capacity = MIN(limit, ctx->cnx->remote_parameters.initial_max_path_id + 1);
+        size_t used = (size_t)ctx->cnx->nb_paths + busy;
+        for (size_t i = 0; i < ctx->server_address_count; ++i) used += ctx->resolvers[i].qualified;
+        if (ctx->energy_saving_multipath || !ctx->cnx->is_multipath_enabled || used >= capacity) return;
     }
+    if (empty == NULL || now < ctx->next_launch) return;
 
-    return sample_ready;
-}
-
-static void slipstream_client_discover_resolver_paths(slipstream_client_ctx_t* client_ctx) {
-    picoquic_cnx_t* cnx = client_ctx->cnx;
-    if (cnx == NULL || client_ctx->resolver_path_ids == NULL) {
-        return;
-    }
-
-    for (int path_index = 0; path_index < cnx->nb_paths; path_index++) {
-        if (cnx->path[path_index] == NULL) {
-            continue;
+    size_t index = SIZE_MAX;
+    uint64_t retry = UINT64_MAX;
+    for (size_t n = 0; n < ctx->server_address_count; ++n) {
+        size_t i = (ctx->cursor + n) % ctx->server_address_count;
+        resolver_t* resolver = &ctx->resolvers[i];
+        if (resolver->qualified || resolver->path.id != SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN) continue;
+        if (resolver->retry_at > now) {
+            if (resolver->retry_at < retry) retry = resolver->retry_at;
+        } else if (!resolver->attempted) {
+            index = i;
+            break;
         }
-        for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-            if (picoquic_compare_addr((const struct sockaddr*)&client_ctx->server_addresses[i].server_address,
-                                      (const struct sockaddr*)&cnx->path[path_index]->peer_addr) == 0) {
-                uint64_t unique_path_id = cnx->path[path_index]->unique_path_id;
-                slipstream_client_record_resolver_path_id(client_ctx, i, unique_path_id);
-                slipstream_client_apply_resolver_mtu(client_ctx, i, unique_path_id, "applied");
-                (void)slipstream_client_sample_resolver_latency(client_ctx, i, unique_path_id);
-                break;
+    }
+    if (index == SIZE_MAX) {
+        /* Never increase a global delay between fresh candidates. Back off
+         * only when every remaining candidate has failed this round. */
+        if (busy == 0) {
+            for (size_t i = 0; i < ctx->server_address_count; ++i) ctx->resolvers[i].attempted = false;
+            ctx->next_launch = MIN(retry, now + 30000000);
+            if (retry == UINT64_MAX) ctx->next_launch = now + 1000000;
+            if (ctx->server_address_count == 1) {
+                ctx->next_launch = MIN(ctx->next_launch, now + 1000000);
+                ctx->resolvers[0].retry_at = ctx->next_launch;
             }
-        }
-    }
-}
-
-static void slipstream_client_forget_resolver_path(slipstream_client_ctx_t* client_ctx,
-                                                   uint64_t unique_path_id) {
-    if (client_ctx->resolver_path_ids == NULL) {
+        } else ctx->next_launch = now + 250000;
         return;
     }
-
-    for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-        if (client_ctx->resolver_path_ids[i] == unique_path_id) {
-            client_ctx->resolver_path_ids[i] = SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN;
-            if (client_ctx->resolver_rtt_us != NULL) {
-                client_ctx->resolver_rtt_us[i] = 0;
-            }
-            if (client_ctx->resolver_rtt_ready != NULL) {
-                client_ctx->resolver_rtt_ready[i] = false;
-            }
-            if (client_ctx->resolver_sampled_at != NULL) {
-                client_ctx->resolver_sampled_at[i] = 0;
-            }
-            client_ctx->server_addresses[i].added = false;
-        }
-    }
-}
-
-static bool slipstream_client_all_resolvers_sampled(const slipstream_client_ctx_t* client_ctx) {
-    if (client_ctx->resolver_rtt_ready == NULL) {
-        return false;
-    }
-
-    for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-        if (!client_ctx->resolver_rtt_ready[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static void slipstream_client_apply_resolver_path_priorities(slipstream_client_ctx_t* client_ctx,
-                                                             size_t preferred_resolver_index) {
-    picoquic_cnx_t* cnx = client_ctx->cnx;
-    if (cnx == NULL || client_ctx->resolver_path_ids == NULL) {
+    resolver_t* resolver = &ctx->resolvers[index];
+    resolver->attempted = true;
+    ctx->cursor = (index + 1) % ctx->server_address_count;
+    ctx->next_launch = now + RESOLVER_STAGGER_US;
+    fprintf(stderr, "Client resolver connect attempt: index=%zu/%zu\n", index + 1, ctx->server_address_count);
+    empty->index = index;
+    empty->started = now;
+    if (slipstream_connect(&ctx->server_addresses[index].server_address, quic, &empty->cnx, ctx) != 0) {
+        penalize(resolver, now);
         return;
     }
-
-    for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-        uint64_t unique_path_id = client_ctx->resolver_path_ids[i];
-        if (unique_path_id == SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN) {
-            continue;
-        }
-
-        int path_index = picoquic_get_path_id_from_unique(cnx, unique_path_id);
-        if (path_index < 0 || path_index >= cnx->nb_paths ||
-            cnx->path[path_index] == NULL || cnx->path[path_index]->path_is_demoted) {
-            continue;
-        }
-
-        picoquic_path_status_enum status =
-            i == preferred_resolver_index ? picoquic_path_status_available : picoquic_path_status_standby;
-        (void)picoquic_set_path_status(cnx, unique_path_id, status);
-    }
+    slipstream_client_set_path_mtu(empty->cnx->path[0], resolver->send_mtu);
 }
 
-static size_t slipstream_client_best_sampled_resolver(const slipstream_client_ctx_t* client_ctx,
-                                                      bool* has_sample,
-                                                      uint64_t current_time) {
-    size_t best_index = client_ctx->active_resolver_index;
-    uint64_t best_score = UINT64_MAX;
-    *has_sample = false;
-
-    if (client_ctx->resolver_rtt_ready == NULL || client_ctx->resolver_rtt_us == NULL) {
-        return best_index;
-    }
-
-    for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-        if (!client_ctx->resolver_rtt_ready[i]) {
-            continue;
-        }
-        uint64_t score = slipstream_client_resolver_score(client_ctx, i, current_time, false);
-        if (score == UINT64_MAX) {
-            continue;
-        }
-        if (!*has_sample || score < best_score) {
-            *has_sample = true;
-            best_score = score;
-            best_index = i;
-        }
-    }
-
-    return best_index;
-}
-
-static void slipstream_client_log_resolver_selection(slipstream_client_ctx_t* client_ctx,
-                                                     size_t best_index,
-                                                     bool has_sample,
-                                                     uint64_t current_time) {
-    char resolver_text[NI_MAXHOST + NI_MAXSERV + 8];
-    for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-        const char* formatted = slipstream_format_sockaddr(&client_ctx->server_addresses[i].server_address,
-                                                           resolver_text, sizeof(resolver_text));
-        if (client_ctx->resolver_rtt_ready != NULL && client_ctx->resolver_rtt_ready[i] &&
-            slipstream_client_resolver_score(client_ctx, i, current_time, true) != UINT64_MAX) {
-            uint64_t loss_permille = client_ctx->resolver_loss_permille == NULL ? 0 :
-                client_ctx->resolver_loss_permille[i];
-            uint64_t cwin = client_ctx->resolver_cwin == NULL ? 0 :
-                client_ctx->resolver_cwin[i];
-            size_t send_mtu = client_ctx->resolver_send_mtu == NULL ? client_query_payload_budget :
-                slipstream_client_clamp_adaptive_mtu(client_ctx->resolver_send_mtu[i]);
-            fprintf(stderr,
-                    "Client resolver latency: index=%zu/%zu resolver=%s rtt=%.1fms loss=%.1f%% cwin=%llu mtu=%zu%s\n",
-                    i + 1, client_ctx->server_address_count, formatted,
-                    (double)client_ctx->resolver_rtt_us[i] / 1000.0,
-                    (double)loss_permille / 10.0,
-                    (unsigned long long)cwin,
-                    send_mtu,
-                    i == best_index ? " best" : "");
-        } else {
-            fprintf(stderr, "Client resolver latency: index=%zu/%zu resolver=%s unavailable\n",
-                    i + 1, client_ctx->server_address_count, formatted);
-        }
-    }
-
-    if (has_sample) {
-        fprintf(stderr, "Client resolver selection complete: best index=%zu/%zu\n",
-                best_index + 1, client_ctx->server_address_count);
-    } else {
-        fprintf(stderr, "Client resolver selection complete: no resolver RTT samples; keeping active index=%zu/%zu\n",
-                client_ctx->active_resolver_index + 1, client_ctx->server_address_count);
-    }
-}
-
-static void slipstream_client_select_resolver(slipstream_client_ctx_t* client_ctx,
-                                              size_t resolver_index,
-                                              uint64_t current_time,
-                                              bool force_reconnect,
-                                              const char* reason) {
-    if (resolver_index >= client_ctx->server_address_count ||
-        resolver_index == client_ctx->active_resolver_index) {
-        return;
-    }
-
-    char old_text[NI_MAXHOST + NI_MAXSERV + 8];
-    char new_text[NI_MAXHOST + NI_MAXSERV + 8];
-    size_t old_index = client_ctx->active_resolver_index;
-    fprintf(stderr,
-            "Client selected resolver (%s): old=%s index=%zu/%zu new=%s index=%zu/%zu\n",
-            reason,
-            old_index < client_ctx->server_address_count ?
-                slipstream_format_sockaddr(&client_ctx->server_addresses[old_index].server_address,
-                                           old_text, sizeof(old_text)) : "unknown",
-            old_index + 1, client_ctx->server_address_count,
-            slipstream_format_sockaddr(&client_ctx->server_addresses[resolver_index].server_address,
-                                       new_text, sizeof(new_text)),
-            resolver_index + 1, client_ctx->server_address_count);
-
-    client_ctx->next_resolver_index = resolver_index;
-    if (client_ctx->first_stream == NULL || force_reconnect) {
-        client_ctx->resolver_switch_pending = true;
-        client_ctx->resolver_failover_pending = force_reconnect;
-        client_ctx->reconnect_pending = true;
-        client_ctx->reconnect_at = current_time;
-        fprintf(stderr,
-                "Client scheduled immediate reconnect to make resolver index=%zu/%zu the main resolver%s\n",
-                resolver_index + 1, client_ctx->server_address_count,
-                force_reconnect ? " (active resolver unhealthy)" : "");
-    } else {
-        fprintf(stderr,
-                "Client using resolver index=%zu/%zu as preferred path; it will become main on the next reconnect\n",
-                resolver_index + 1, client_ctx->server_address_count);
-    }
-
-    slipstream_client_apply_resolver_path_priorities(client_ctx, resolver_index);
-    if (client_ctx->cnx != NULL) {
-        picoquic_reinsert_by_wake_time(client_ctx->cnx->quic, client_ctx->cnx, current_time);
-    }
-}
-
-static void slipstream_client_finish_resolver_selection(slipstream_client_ctx_t* client_ctx,
-                                                        uint64_t current_time) {
-    if (!client_ctx->resolver_selection_in_progress) {
-        return;
-    }
-
-    slipstream_client_discover_resolver_paths(client_ctx);
-
-    bool has_sample = false;
-    size_t best_index = slipstream_client_best_sampled_resolver(client_ctx, &has_sample, current_time);
-    if (!has_sample || best_index >= client_ctx->server_address_count) {
-        best_index = client_ctx->active_resolver_index;
-    } else if (best_index != client_ctx->active_resolver_index &&
-        client_ctx->active_resolver_index < client_ctx->server_address_count) {
-        uint64_t best_score =
-            slipstream_client_resolver_score(client_ctx, best_index, current_time, false);
-        uint64_t active_score =
-            slipstream_client_resolver_score(client_ctx, client_ctx->active_resolver_index, current_time, false);
-        if (active_score != UINT64_MAX &&
-            best_score + SLIPSTREAM_RESOLVER_SWITCH_SCORE_MARGIN_US >= active_score) {
-            best_index = client_ctx->active_resolver_index;
-        }
-    }
-
-    slipstream_client_log_resolver_selection(client_ctx, best_index, has_sample, current_time);
-    client_ctx->resolver_selection_in_progress = false;
-    client_ctx->resolver_selection_done = true;
-    client_ctx->resolver_reselection_next_at = current_time + client_ctx->resolver_reselection_interval_us;
-
-    if (has_sample && best_index != client_ctx->active_resolver_index) {
-        slipstream_client_select_resolver(client_ctx, best_index, current_time, false, "better path");
-    } else {
-        client_ctx->next_resolver_index = client_ctx->active_resolver_index;
-        slipstream_client_apply_resolver_path_priorities(client_ctx, best_index);
-        if (client_ctx->cnx != NULL) {
-            picoquic_reinsert_by_wake_time(client_ctx->cnx->quic, client_ctx->cnx, current_time);
-        }
-    }
-}
-
-static void slipstream_client_maybe_finish_resolver_selection(slipstream_client_ctx_t* client_ctx,
-                                                              uint64_t current_time) {
-    if (!client_ctx->resolver_selection_in_progress || !client_ctx->ready || client_ctx->cnx == NULL) {
-        return;
-    }
-
-    slipstream_client_discover_resolver_paths(client_ctx);
-    bool all_sampled = slipstream_client_all_resolvers_sampled(client_ctx);
-    bool min_elapsed =
-        current_time - client_ctx->resolver_selection_started_at >= SLIPSTREAM_RESOLVER_SELECTION_MIN_US;
-    bool timed_out = current_time >= client_ctx->resolver_selection_deadline_at;
-
-    if ((all_sampled && min_elapsed) || timed_out) {
-        slipstream_client_finish_resolver_selection(client_ctx, current_time);
-    }
-}
-
-static void slipstream_client_note_resolver_path_event(slipstream_client_ctx_t* client_ctx,
-                                                       picoquic_cnx_t* cnx,
-                                                       uint64_t unique_path_id) {
-    size_t resolver_index = slipstream_client_find_resolver_by_path_id(client_ctx, cnx, unique_path_id);
-    if (resolver_index == SIZE_MAX) {
-        return;
-    }
-
-    slipstream_client_record_resolver_path_id(client_ctx, resolver_index, unique_path_id);
-    if (client_ctx->resolver_selection_in_progress) {
-        (void)picoquic_subscribe_to_quality_update_per_path(cnx, unique_path_id, 0,
-                                                            SLIPSTREAM_RESOLVER_SELECTION_RTT_DELTA_US);
-    }
-    (void)slipstream_client_sample_resolver_latency(client_ctx, resolver_index, unique_path_id);
-    slipstream_client_maybe_finish_resolver_selection(client_ctx, picoquic_current_time());
-}
-
-static bool slipstream_client_should_log_resolver_quality(slipstream_client_ctx_t* client_ctx,
-                                                          picoquic_cnx_t* cnx,
-                                                          uint64_t unique_path_id,
-                                                          uint64_t current_time) {
-    size_t resolver_index = slipstream_client_find_resolver_by_path_id(client_ctx, cnx, unique_path_id);
-    if (resolver_index == SIZE_MAX || client_ctx->resolver_quality_log_next_at == NULL) {
+static bool claim_connection(slipstream_client_ctx_t* ctx, picoquic_cnx_t* cnx, uint64_t now) {
+    if (ctx->cnx != NULL) return false;
+    for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
+        resolver_attempt_t* slot = &ctx->attempts[i];
+        if (slot->cnx != cnx) continue;
+        ctx->active_resolver_index = slot->index;
+        ctx->cnx = cnx;
+        ctx->ready = true;
+        ctx->last_progress = now;
+        ctx->next_probe = now;
+        ctx->next_health = now;
+        ctx->next_selection = now + ctx->resolver_reselection_interval_us;
+        resolver_t* resolver = &ctx->resolvers[slot->index];
+        resolver->backoff = resolver->retry_at = 0;
+        resolver->path.id = cnx->path[0]->unique_path_id;
+        resolver->path.last_rx = now;
+        ctx->verified_count = 1;
+        resolver->path.rtt = cnx->path[0]->rtt_sample;
+        *slot = (resolver_attempt_t){0};
+        report_status(ctx, now);
         return true;
     }
-
-    if (current_time < client_ctx->resolver_quality_log_next_at[resolver_index]) {
-        return false;
-    }
-    client_ctx->resolver_quality_log_next_at[resolver_index] =
-        current_time + SLIPSTREAM_RESOLVER_QUALITY_LOG_INTERVAL_US;
-    return true;
+    return false;
 }
 
-static void slipstream_client_start_resolver_selection(slipstream_client_ctx_t* client_ctx,
-                                                       picoquic_cnx_t* cnx,
-                                                       uint64_t current_time) {
-    if (client_ctx->server_address_count <= 1 ||
-        client_ctx->resolver_selection_in_progress || client_ctx->resolver_path_ids == NULL ||
-        client_ctx->active_resolver_index >= client_ctx->server_address_count ||
-        cnx == NULL || cnx->path[0] == NULL) {
+static void sample_path(slipstream_client_ctx_t* ctx, size_t index, picoquic_path_t* path, uint64_t now) {
+    resolver_t* resolver = &ctx->resolvers[index];
+    resolver_path_t* sample = &resolver->path;
+    if (sample->id != path->unique_path_id)
+        *sample = (resolver_path_t){ .id = path->unique_path_id };
+    /* smoothed_rtt starts at 250ms even on a black hole. Only received
+     * 1-RTT packets count; merely sending a challenge is not progress. */
+    if (!path->challenge_verified || path->path_is_demoted || path->challenge_failed ||
+        path->received == 0 || (path->rtt_sample == 0 && path->rtt_min == 0)) {
+        sample->verified = false;
         return;
     }
-
-    client_ctx->resolver_selection_in_progress = true;
-    client_ctx->resolver_selection_done = false;
-    client_ctx->resolver_selection_started_at = current_time;
-    client_ctx->resolver_selection_deadline_at = current_time + SLIPSTREAM_RESOLVER_SELECTION_TIMEOUT_US;
-    client_ctx->resolver_reselection_next_at = current_time + client_ctx->resolver_reselection_interval_us;
-
-    uint64_t active_path_id = cnx->path[0]->unique_path_id;
-    slipstream_client_record_resolver_path_id(client_ctx, client_ctx->active_resolver_index, active_path_id);
-    (void)slipstream_client_sample_resolver_latency(client_ctx, client_ctx->active_resolver_index, active_path_id);
-    picoquic_subscribe_to_quality_update(cnx, 0, SLIPSTREAM_RESOLVER_SELECTION_RTT_DELTA_US);
-    slipstream_client_discover_resolver_paths(client_ctx);
-
-    fprintf(stderr,
-            "Client resolver selection started: resolvers=%zu test-window=%.1fs timeout=%.1fs\n",
-            client_ctx->server_address_count,
-            (double)SLIPSTREAM_RESOLVER_SELECTION_MIN_US / 1000000.0,
-            (double)SLIPSTREAM_RESOLVER_SELECTION_TIMEOUT_US / 1000000.0);
+    if (sample->rx_bytes != path->received) {
+        sample->rx_bytes = path->received;
+        sample->last_rx = now;
+        sample->rtt = path->smoothed_rtt;
+        ctx->last_progress = now;
+        if (!sample->verified) {
+            resolver->retry_at = resolver->backoff = 0;
+            sample->verified = true;
+        }
+    }
+    uint64_t sent = picoquic_get_sequence_number(ctx->cnx, path, picoquic_packet_context_application);
+    uint64_t lost = path->nb_losses_found;
+    sample->cwin = path->cwin;
+    if (sent < sample->sent || lost < sample->lost) {
+        sample->sent = sent;
+        sample->lost = lost;
+    } else if (sent - sample->sent >= SLIPSTREAM_RESOLVER_HEALTH_MIN_SENT_DELTA) {
+        sample->loss_permille = MIN(1000u, (lost - sample->lost) * 1000 / (sent - sample->sent));
+        sample->sent = sent;
+        sample->lost = lost;
+        if (sample->loss_permille >= SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE) {
+            if (sample->bad_windows < UINT8_MAX) sample->bad_windows++;
+        } else sample->bad_windows = 0;
+        slipstream_client_maybe_adapt_resolver_mtu(ctx, index, sample->id, now);
+    }
 }
 
-static bool slipstream_client_resolver_health_bad(const slipstream_client_ctx_t* client_ctx,
-                                                  size_t resolver_index) {
-    if (resolver_index >= client_ctx->server_address_count ||
-        client_ctx->resolver_loss_permille == NULL) {
-        return false;
-    }
-
-    uint64_t loss_permille = client_ctx->resolver_loss_permille[resolver_index];
-    bool cwin_collapsed = client_ctx->resolver_cwin != NULL &&
-        client_ctx->resolver_cwin[resolver_index] > 0 &&
-        client_ctx->resolver_cwin[resolver_index] <= SLIPSTREAM_RESOLVER_CWIN_COLLAPSED_BYTES;
-
-    return loss_permille >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_LOSS_PERMILLE ||
-        (cwin_collapsed && loss_permille > 0);
-}
-
-static void slipstream_client_maybe_failover_active_resolver(slipstream_client_ctx_t* client_ctx,
-                                                             uint64_t current_time) {
-    if (client_ctx->server_address_count <= 1 || client_ctx->reconnect_pending ||
-        client_ctx->active_resolver_index >= client_ctx->server_address_count ||
-        current_time < client_ctx->resolver_failover_next_at) {
+static void fill_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
+    picoquic_cnx_t* cnx = ctx->cnx;
+    if (ctx->energy_saving_multipath || !cnx->is_multipath_enabled || now < ctx->next_probe) return;
+    size_t limit = MIN(SLIPSTREAM_MAX_RESOLVER_PATHS, cnx->remote_parameters.initial_max_path_id + 1);
+    if ((size_t)cnx->nb_paths >= limit || (size_t)cnx->nb_paths >= ctx->server_address_count) {
+        ctx->next_probe = now + ctx->resolver_health_interval_us;
         return;
     }
-
-    size_t active_index = client_ctx->active_resolver_index;
-    if (!slipstream_client_resolver_health_bad(client_ctx, active_index)) {
-        client_ctx->active_resolver_bad_windows = 0;
-        return;
-    }
-
-    if (client_ctx->active_resolver_bad_windows < UINT8_MAX) {
-        client_ctx->active_resolver_bad_windows++;
-    }
-    if (client_ctx->active_resolver_bad_windows < SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS) {
-        return;
-    }
-
-    if (client_ctx->resolver_unhealthy_until != NULL) {
-        client_ctx->resolver_unhealthy_until[active_index] =
-            current_time + SLIPSTREAM_RESOLVER_UNHEALTHY_COOLDOWN_US;
-    }
-
-    bool has_sample = false;
-    size_t best_index = slipstream_client_best_sampled_resolver(client_ctx, &has_sample, current_time);
-    if (!has_sample || best_index == active_index || best_index >= client_ctx->server_address_count) {
-        if (client_ctx->energy_saving_multipath) {
-            best_index = slipstream_client_next_resolver_index(client_ctx, active_index);
-            fprintf(stderr,
-                    "Client active resolver unhealthy without standby sample; battery-saving failover will try resolver index=%zu/%zu\n",
-                    best_index + 1, client_ctx->server_address_count);
-        } else {
-            fprintf(stderr,
-                    "Client active resolver unhealthy, but no verified better resolver is available yet; keeping current resolver\n");
-            client_ctx->active_resolver_bad_windows = 0;
+    ctx->next_probe = now + 1000000;
+    for (size_t n = 0; n < ctx->server_address_count; ++n) {
+        size_t i = (ctx->cursor + n) % ctx->server_address_count;
+        resolver_t* resolver = &ctx->resolvers[i];
+        if (!resolver->qualified) continue;
+        int pi = -1;
+        int rc = picoquic_probe_new_path_ex(cnx, (struct sockaddr*)&ctx->server_addresses[i].server_address,
+            (struct sockaddr*)&cnx->path[0]->local_addr, 0, now, 0, &pi);
+        /* No peer CID yet is not a failure of this resolver. */
+        if (rc != 0 || pi < 0 || pi >= cnx->nb_paths) {
+            ctx->next_probe = now + 300000;
             return;
         }
+        resolver->path = (resolver_path_t){ .id = cnx->path[pi]->unique_path_id };
+        resolver->qualified = false;
+        ctx->next_probe = now + RESOLVER_STAGGER_US;
+        slipstream_client_apply_resolver_mtu(ctx, i, resolver->path.id, "applied");
+        picoquic_reinsert_by_wake_time(cnx->quic, cnx, now);
+        break;
     }
-
-    uint64_t loss_permille = client_ctx->resolver_loss_permille == NULL ? 0 :
-        client_ctx->resolver_loss_permille[active_index];
-    uint64_t cwin = client_ctx->resolver_cwin == NULL ? 0 :
-        client_ctx->resolver_cwin[active_index];
-    size_t mtu = client_ctx->resolver_send_mtu == NULL ? client_query_payload_budget :
-        slipstream_client_clamp_adaptive_mtu(client_ctx->resolver_send_mtu[active_index]);
-    fprintf(stderr,
-            "Client active resolver unhealthy: index=%zu/%zu loss=%.1f%% cwin=%llu mtu=%zu; trying resolver index=%zu/%zu\n",
-            active_index + 1, client_ctx->server_address_count,
-            (double)loss_permille / 10.0,
-            (unsigned long long)cwin,
-            mtu,
-            best_index + 1, client_ctx->server_address_count);
-
-    client_ctx->active_resolver_bad_windows = 0;
-    client_ctx->resolver_failover_next_at = current_time + SLIPSTREAM_RESOLVER_FAILOVER_MIN_INTERVAL_US;
-    slipstream_client_select_resolver(client_ctx, best_index, current_time, false, "active unhealthy");
 }
 
-static void slipstream_client_run_resolver_health_check(slipstream_client_ctx_t* client_ctx,
-                                                        uint64_t current_time) {
-    if (!client_ctx->ready || client_ctx->cnx == NULL) {
-        return;
-    }
-    if (client_ctx->resolver_health_next_at != 0 &&
-        current_time < client_ctx->resolver_health_next_at) {
-        return;
-    }
-    client_ctx->resolver_health_next_at = current_time + client_ctx->resolver_health_interval_us;
-
-    if (client_ctx->cnx->path[0] != NULL &&
-        client_ctx->active_resolver_index < client_ctx->server_address_count) {
-        uint64_t active_path_id = client_ctx->cnx->path[0]->unique_path_id;
-        slipstream_client_record_resolver_path_id(client_ctx, client_ctx->active_resolver_index, active_path_id);
-        (void)slipstream_client_sample_resolver_latency(client_ctx, client_ctx->active_resolver_index,
-                                                        active_path_id);
-    }
-
-    slipstream_client_discover_resolver_paths(client_ctx);
-    slipstream_client_maybe_finish_resolver_selection(client_ctx, current_time);
-    if (!client_ctx->resolver_selection_in_progress &&
-        !client_ctx->energy_saving_multipath &&
-        (client_ctx->resolver_reselection_next_at == 0 ||
-         current_time >= client_ctx->resolver_reselection_next_at)) {
-        slipstream_client_start_resolver_selection(client_ctx, client_ctx->cnx, current_time);
-    }
-    slipstream_client_maybe_failover_active_resolver(client_ctx, current_time);
-}
-
-static int slipstream_client_connect_resolver(picoquic_quic_t* quic, slipstream_client_ctx_t* client_ctx,
-                                              size_t resolver_index) {
-    if (resolver_index >= client_ctx->server_address_count) {
-        return -1;
-    }
-
-    picoquic_cnx_t* cnx = NULL;
-    char resolver_text[NI_MAXHOST + NI_MAXSERV + 8];
-    fprintf(stderr, "Client resolver connect attempt: index=%zu/%zu resolver=%s\n",
-            resolver_index + 1, client_ctx->server_address_count,
-            slipstream_format_sockaddr(&client_ctx->server_addresses[resolver_index].server_address,
-                                       resolver_text, sizeof(resolver_text)));
-
-    int ret = slipstream_connect(&client_ctx->server_addresses[resolver_index].server_address, quic, &cnx, client_ctx);
-    if (ret == 0) {
-        client_ctx->active_resolver_index = resolver_index;
-        client_ctx->next_resolver_index = slipstream_client_next_resolver_index(client_ctx, resolver_index);
-        client_ctx->connect_started_at = picoquic_current_time();
-        slipstream_client_apply_resolver_connect_mtu(client_ctx, resolver_index);
-    }
-    return ret;
-}
-
-static int slipstream_client_connect_next_resolver(picoquic_quic_t* quic, slipstream_client_ctx_t* client_ctx) {
-    if (client_ctx->server_address_count == 0) {
-        fprintf(stderr, "Client has no resolver addresses configured\n");
-        return -1;
-    }
-
-    size_t start_index = client_ctx->next_resolver_index;
-    if (start_index >= client_ctx->server_address_count) {
-        start_index = 0;
-    }
-
-    int last_ret = -1;
-    for (size_t attempt = 0; attempt < client_ctx->server_address_count; attempt++) {
-        size_t resolver_index = (start_index + attempt) % client_ctx->server_address_count;
-        last_ret = slipstream_client_connect_resolver(quic, client_ctx, resolver_index);
-        if (last_ret == 0) {
-            return 0;
+static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
+    picoquic_cnx_t* cnx = ctx->cnx;
+    if (ctx->first_stream == NULL) ctx->demand_since = 0;
+    else if (!ctx->demand_since) ctx->demand_since = now;
+    if (now < ctx->next_health) return;
+    ctx->next_health = now + ctx->resolver_health_interval_us;
+    size_t count = 0;
+    size_t best = SIZE_MAX;
+    size_t live = SIZE_MAX;
+    uint64_t best_score = UINT64_MAX;
+    uint64_t active_score = UINT64_MAX;
+    for (int pi = 0; pi < cnx->nb_paths; ++pi) {
+        picoquic_path_t* path = cnx->path[pi];
+        size_t i = slipstream_client_find_resolver_by_path_id(ctx, cnx, path->unique_path_id);
+        if (i == SIZE_MAX) continue;
+        sample_path(ctx, i, path, now);
+        resolver_path_t* sample = &ctx->resolvers[i].path;
+        if (!sample->verified || elapsed(now, sample->last_rx) > SLIPSTREAM_RESOLVER_SAMPLE_STALE_US) continue;
+        count++;
+        live = i;
+        uint64_t score = sample->rtt + sample->loss_permille * SLIPSTREAM_RESOLVER_LOSS_SCORE_US_PER_PERMILLE;
+        if (i == ctx->active_resolver_index) active_score = score;
+        if (sample->bad_windows < SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS && score < best_score) {
+            best = i;
+            best_score = score;
         }
-        client_ctx->next_resolver_index = slipstream_client_next_resolver_index(client_ctx, resolver_index);
+        /* Healthy peers share the available tier. Suppress only sustained
+         * losses, not a small initial congestion window on a DNS link. */
+        bool standby = sample->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS;
+        if (path->path_is_standby != standby && (!standby || i != ctx->active_resolver_index)) {
+            picoquic_set_path_status(cnx, sample->id, standby ?
+                picoquic_path_status_standby : picoquic_path_status_available);
+        }
     }
-
-    return last_ret;
-}
-
-static void slipstream_client_connection_lost(slipstream_client_ctx_t* client_ctx) {
-    if (should_shutdown || client_ctx->reconnect_pending) {
+    if (best == SIZE_MAX && active_score == UINT64_MAX) best = live;
+    size_t old = ctx->active_resolver_index;
+    resolver_path_t* active = &ctx->resolvers[old].path;
+    bool impaired = active_score == UINT64_MAX || active->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS;
+    if (best != SIZE_MAX && best != old && (impaired || (now >= ctx->next_selection &&
+        best_score + SLIPSTREAM_RESOLVER_SWITCH_SCORE_MARGIN_US < active_score))) {
+        ctx->active_resolver_index = best;
+        if (active->verified && impaired) picoquic_set_path_status(cnx, active->id, picoquic_path_status_standby);
+        ctx->next_selection = now + ctx->resolver_reselection_interval_us;
+    }
+    if (ctx->demand_since && elapsed(now, MAX(ctx->last_progress, ctx->demand_since)) >= RESOLVER_STALL_US) {
+        fprintf(stderr, "SSTREAM stalled index=%zu\n", ctx->active_resolver_index + 1);
+        penalize(&ctx->resolvers[ctx->active_resolver_index], now);
+        ctx->reconnect_pending = true;
         return;
     }
-    client_ctx->ready = false;
-    client_ctx->connect_started_at = 0;
-    char resolver_text[NI_MAXHOST + NI_MAXSERV + 8];
-    if (client_ctx->active_resolver_index < client_ctx->server_address_count) {
-        fprintf(stderr, "Client QUIC connection lost: resolver=%s index=%zu/%zu\n",
-                slipstream_format_sockaddr(&client_ctx->server_addresses[client_ctx->active_resolver_index].server_address,
-                                           resolver_text, sizeof(resolver_text)),
-                client_ctx->active_resolver_index + 1, client_ctx->server_address_count);
-    } else {
-        fprintf(stderr, "Client QUIC connection lost\n");
-    }
-    slipstream_client_schedule_reconnect(client_ctx, picoquic_current_time());
+    bool report = old != ctx->active_resolver_index || count != ctx->verified_count ||
+        elapsed(now, ctx->last_status) >= 15000000;
+    ctx->verified_count = count;
+    if (report) report_status(ctx, now);
 }
 
-static void slipstream_client_check_connect_timeout(slipstream_client_ctx_t* client_ctx, uint64_t current_time) {
-    if (should_shutdown || client_ctx->ready || client_ctx->reconnect_pending || client_ctx->cnx == NULL ||
-        client_ctx->connect_started_at == 0 ||
-        current_time - client_ctx->connect_started_at < SLIPSTREAM_RESOLVER_CONNECT_TIMEOUT_US) {
-        return;
+static uint64_t resolver_tick(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, uint64_t now) {
+    if (ctx->cnx != NULL) {
+        if (ctx->cnx->cnx_state >= picoquic_state_disconnecting) ctx->reconnect_pending = true;
+        if (!ctx->reconnect_pending) maintain_paths(ctx, now);
+        if (ctx->reconnect_pending) {
+            for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
+                if (ctx->attempts[i].cnx != NULL) clear_attempt(&ctx->attempts[i]);
+            }
+            start_search(ctx, now);
+            slipstream_client_set_query_mtu(quic, client_query_payload_budget);
+        }
     }
-
-    char resolver_text[NI_MAXHOST + NI_MAXSERV + 8];
-    if (client_ctx->active_resolver_index < client_ctx->server_address_count) {
-        fprintf(stderr, "Client QUIC connect timed out: resolver=%s index=%zu/%zu; trying next resolver\n",
-                slipstream_format_sockaddr(&client_ctx->server_addresses[client_ctx->active_resolver_index].server_address,
-                                           resolver_text, sizeof(resolver_text)),
-                client_ctx->active_resolver_index + 1, client_ctx->server_address_count);
-        slipstream_client_note_resolver_connect_timeout(client_ctx, client_ctx->active_resolver_index, current_time);
-    } else {
-        fprintf(stderr, "Client QUIC connect timed out; trying next resolver\n");
+    race_resolvers(quic, ctx, now);
+    uint64_t deadline = now + 30000000;
+    if (ctx->ready) {
+        fill_paths(ctx, now);
+        deadline = ctx->next_health;
+        if (!ctx->energy_saving_multipath && ctx->cnx->is_multipath_enabled)
+            deadline = MIN(deadline, ctx->next_probe);
     }
-
-    picoquic_delete_cnx(client_ctx->cnx);
-    client_ctx->cnx = NULL;
-    client_ctx->connect_started_at = 0;
-    slipstream_client_schedule_reconnect(client_ctx, current_time);
-}
-
-static int slipstream_client_reconnect(picoquic_quic_t* quic, slipstream_client_ctx_t* client_ctx) {
-    if (client_ctx->resolver_switch_pending && !client_ctx->resolver_failover_pending &&
-        client_ctx->first_stream != NULL) {
-        fprintf(stderr,
-                "Client resolver switch deferred because local TCP streams are active; preferred resolver index=%zu/%zu\n",
-                client_ctx->next_resolver_index + 1, client_ctx->server_address_count);
-        client_ctx->active_resolver_index = client_ctx->next_resolver_index;
-        client_ctx->reconnect_pending = false;
-        client_ctx->resolver_switch_pending = false;
-        client_ctx->resolver_failover_pending = false;
-        slipstream_client_apply_resolver_path_priorities(client_ctx, client_ctx->active_resolver_index);
-        return 0;
+    if (ctx->next_launch > now) deadline = MIN(deadline, ctx->next_launch);
+    for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
+        if (ctx->attempts[i].cnx != NULL) deadline = MIN(deadline, now + 250000);
     }
-    client_ctx->resolver_switch_pending = false;
-    client_ctx->resolver_failover_pending = false;
-
-    while (client_ctx->first_stream != NULL) {
-        slipstream_client_free_stream_ctx(client_ctx, client_ctx->first_stream);
-    }
-
-    if (client_ctx->cnx != NULL) {
-        picoquic_delete_cnx(client_ctx->cnx);
-        client_ctx->cnx = NULL;
-    }
-
-    client_ctx->ready = false;
-    slipstream_client_reset_paths(client_ctx);
-    slipstream_client_use_legacy_queries(client_ctx);
-    slipstream_client_set_query_mtu(quic, client_query_payload_budget);
-
-    fprintf(stderr, "Client reconnect attempt starting: next-resolver=%zu/%zu\n",
-            client_ctx->next_resolver_index + 1, client_ctx->server_address_count);
-    int ret = slipstream_client_connect_next_resolver(quic, client_ctx);
-    if (ret == 0) {
-        client_ctx->reconnect_pending = false;
-        fprintf(stderr, "Client reconnect attempt created; waiting for QUIC confirmation\n");
-        return 0;
-    }
-
-    client_ctx->cnx = NULL;
-    fprintf(stderr, "Client reconnect attempt failed, ret = %d\n", ret);
-    slipstream_client_schedule_reconnect(client_ctx, picoquic_current_time());
-    return ret;
+    return deadline;
 }
 
 void slipstream_client_mark_active_pass(slipstream_client_ctx_t* client_ctx) {
@@ -1946,173 +1342,31 @@ void slipstream_client_mark_active_pass(slipstream_client_ctx_t* client_ctx) {
     }
 }
 
-void slipstream_add_paths(slipstream_client_ctx_t* client_ctx) {
-    picoquic_cnx_t* cnx = client_ctx->cnx;
-    if (cnx == NULL || client_ctx->server_address_count <= 1) {
-        return;
+/* The accept thread passes descriptors, never pointers into the stream list. */
+static void drain_accepted(slipstream_client_ctx_t* ctx, bool shutdown_pending) {
+    pthread_mutex_lock(&ctx->pending_lock);
+    for (size_t i = 0; i < ctx->pending_count; i++) {
+        int fd = ctx->pending[i];
+        slipstream_client_stream_ctx_t* stream = shutdown_pending ? NULL : slipstream_client_create_stream_ctx(ctx, fd);
+        if (stream == NULL) close(fd);
+        else stream->set_active = 1;
     }
-    if (!cnx->is_multipath_enabled || cnx->path[0] == NULL) {
-        if (!client_ctx->resolver_paths_unavailable_logged) {
-            fprintf(stderr,
-                    "Client resolver multipath unavailable; using primary resolver only (secondary resolvers=%zu)\n",
-                    client_ctx->server_address_count - 1);
-            client_ctx->resolver_paths_unavailable_logged = true;
-        }
-        return;
-    }
-    if (client_ctx->energy_saving_multipath && !client_ctx->resolver_failover_pending) {
-        return;
-    }
-
-    uint64_t current_time = picoquic_current_time();
-    // add rest of the resolvers
-    for (size_t offset = 1; offset < client_ctx->server_address_count; offset++) {
-        size_t i = (client_ctx->active_resolver_index + offset) % client_ctx->server_address_count;
-        address_t* slipstream_path = &client_ctx->server_addresses[i];
-        if (slipstream_path->added) {
-            continue;
-        }
-        if (client_ctx->resolver_probe_next_at != NULL &&
-            current_time < client_ctx->resolver_probe_next_at[i]) {
-            continue;
-        }
-
-        // if (current_time - cnx->start_time < 10000000) {
-        //     DBG_PRINTF("Can't add path yet", NULL);
-        //     continue;
-        // }
-
-        char addr_text[NI_MAXHOST + NI_MAXSERV + 8];
-        //fprintf(stderr, "Client probing resolver path: %s\n",
-        //        slipstream_format_sockaddr(&slipstream_path->server_address, addr_text, sizeof(addr_text)));
-        int path_id = -2;
-        int probe_ret = picoquic_probe_new_path_ex(cnx, (struct sockaddr*)&slipstream_path->server_address, (struct sockaddr*)&cnx->path[0]->local_addr, 0, current_time, 0, &path_id);
-        if (path_id < 0) {
-            uint64_t delay = SLIPSTREAM_RESOLVER_PROBE_INITIAL_DELAY_US;
-            if (client_ctx->resolver_probe_delay != NULL && client_ctx->resolver_probe_delay[i] != 0) {
-                delay = client_ctx->resolver_probe_delay[i];
-            }
-            if (client_ctx->resolver_probe_next_at != NULL) {
-                client_ctx->resolver_probe_next_at[i] = current_time + delay;
-            }
-            if (client_ctx->resolver_probe_delay != NULL) {
-                client_ctx->resolver_probe_delay[i] = delay * 2;
-                if (client_ctx->resolver_probe_delay[i] > SLIPSTREAM_RESOLVER_PROBE_MAX_DELAY_US) {
-                    client_ctx->resolver_probe_delay[i] = SLIPSTREAM_RESOLVER_PROBE_MAX_DELAY_US;
-                }
-            }
-            DBG_PRINTF("Failed adding path", NULL);
-            //fprintf(stderr, "Client resolver path probe failed: %s ret=%d; retry in %.1f seconds\n",
-            //        addr_text, probe_ret, (double)delay / 1000000.0);
-            continue;
-        }
-        DBG_PRINTF("Added path", NULL);
-        uint64_t unique_path_id = SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN;
-        if (path_id >= 0 && path_id < cnx->nb_paths && cnx->path[path_id] != NULL) {
-            unique_path_id = cnx->path[path_id]->unique_path_id;
-            slipstream_client_record_resolver_path_id(client_ctx, i, unique_path_id);
-            slipstream_client_apply_resolver_mtu(client_ctx, i, unique_path_id, "applied");
-            if (client_ctx->resolver_selection_in_progress) {
-                (void)picoquic_subscribe_to_quality_update_per_path(
-                    cnx, unique_path_id, 0, SLIPSTREAM_RESOLVER_SELECTION_RTT_DELTA_US);
-            }
-        }
-        fprintf(stderr, "Client resolver path added: %s path=%d id=%llu\n",
-                addr_text, path_id, (unsigned long long)unique_path_id);
-
-        picoquic_reinsert_by_wake_time(cnx->quic, cnx, current_time);
-        slipstream_path->added = true;
-        if (client_ctx->resolver_probe_next_at != NULL) {
-            client_ctx->resolver_probe_next_at[i] = 0;
-        }
-        if (client_ctx->resolver_probe_delay != NULL) {
-            client_ctx->resolver_probe_delay[i] = 0;
-        }
-    }
+    ctx->pending_count = 0;
+    pthread_mutex_unlock(&ctx->pending_lock);
 }
 
 int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum cb_mode,
                                    void* callback_ctx, void* callback_arg) {
     slipstream_client_ctx_t* client_ctx = callback_ctx;
 
-    if (client_ctx->closed) {
-        return 0;
-    }
-
     switch (cb_mode) {
     case picoquic_packet_loop_before_select:
         client_ctx->metrics_loop_wakeups++;
-        {
-            uint64_t current_time = picoquic_current_time();
-            slipstream_client_check_connect_timeout(client_ctx, current_time);
-            uint64_t next_deadline = current_time + 30000000;
-            if (!client_ctx->ready && client_ctx->connect_started_at != 0) {
-                const uint64_t deadline = client_ctx->connect_started_at + SLIPSTREAM_RESOLVER_CONNECT_TIMEOUT_US;
-                if (deadline < next_deadline) next_deadline = deadline;
-            }
-            if (client_ctx->reconnect_pending && client_ctx->reconnect_at < next_deadline) {
-                next_deadline = client_ctx->reconnect_at;
-            }
-            if (client_ctx->ready) {
-                if (client_ctx->resolver_health_next_at != 0 &&
-                    client_ctx->resolver_health_next_at < next_deadline) {
-                    next_deadline = client_ctx->resolver_health_next_at;
-                }
-                if (!client_ctx->energy_saving_multipath &&
-                    client_ctx->resolver_reselection_next_at != 0 &&
-                    client_ctx->resolver_reselection_next_at < next_deadline) {
-                    next_deadline = client_ctx->resolver_reselection_next_at;
-                }
-                if (client_ctx->resolver_probe_next_at != NULL) {
-                    for (size_t i = 0; i < client_ctx->server_address_count; i++) {
-                        const uint64_t deadline = client_ctx->resolver_probe_next_at[i];
-                        if (deadline != 0 && deadline < next_deadline) next_deadline = deadline;
-                    }
-                }
-            }
-            client_ctx->thread_ctx->param->delay_max = (int64_t)(next_deadline > current_time ?
-                next_deadline - current_time : 1000);
-        }
-
-        if (should_shutdown) {
-            // Iterate and close all connections
-            picoquic_cnx_t* cnx = picoquic_get_first_cnx(quic);
-            bool has_unclosed = false;
-            while (cnx != NULL) {
-                DBG_PRINTF("CNX state: %d", cnx->cnx_state);
-                if (cnx->cnx_state != picoquic_state_disconnected) {
-                    has_unclosed = true;
-                }
-
-                picoquic_close(cnx, 0); // 0 = no error, or use appropriate error code
-
-                if (cnx->cnx_state == picoquic_state_draining) {
-                    picoquic_connection_disconnect(cnx);
-                }
-
-                cnx = picoquic_get_next_cnx(cnx);
-            }
-
-            if (!has_unclosed) {
-                DBG_PRINTF("All connections closed, shutting down.", NULL);
-                return -1;
-            }
-            break;
-        }
-
-        if (client_ctx->cnx != NULL && client_ctx->cnx->cnx_state == picoquic_state_disconnected) {
-            slipstream_client_connection_lost(client_ctx);
-        }
-
-        if (client_ctx->reconnect_pending && picoquic_current_time() >= client_ctx->reconnect_at) {
-            (void)slipstream_client_reconnect(quic, client_ctx);
-        }
-
-        if (client_ctx->ready) {
-            uint64_t current_time = picoquic_current_time();
-            slipstream_client_run_resolver_health_check(client_ctx, current_time);
-            slipstream_add_paths(client_ctx);
-        }
+        if (should_shutdown) return -1;
+        drain_accepted(client_ctx, false);
+        uint64_t now = picoquic_current_time();
+        uint64_t deadline = resolver_tick(quic, client_ctx, now);
+        client_ctx->thread_ctx->param->delay_max = (int64_t)MAX(elapsed(deadline, now), 1000);
         slipstream_client_mark_active_pass(client_ctx);
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
 
@@ -2127,14 +1381,6 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
 
         break;
-    case picoquic_packet_loop_after_send:
-        if (callback_ctx == NULL) {
-            return 0;
-        }
-
-        if (client_ctx->cnx != NULL && client_ctx->cnx->cnx_state == picoquic_state_disconnected) {
-            slipstream_client_connection_lost(client_ctx);
-        }
     default:
         break;
     }
@@ -2155,70 +1401,22 @@ static void slipstream_client_arm_poller(picoquic_cnx_t* cnx,
     }
 }
 
-typedef struct st_slipstream_client_accepter_args {
-    int fd;
-    slipstream_client_ctx_t* client_ctx;
-    slipstream_client_stream_ctx_t* stream_ctx;
-    picoquic_network_thread_ctx_t* thread_ctx;
-} slipstream_client_accepter_args;
-
-void* slipstream_client_accepter(void* arg) {
-    slipstream_client_accepter_args* args = arg;
-
-    while (1) {
-        // Accept incoming client connection
-        struct sockaddr_in client_addr;
-        socklen_t client_len = sizeof(client_addr);
-        int client_sock = accept(args->fd, (struct sockaddr*)&client_addr, &client_len);
-        if (client_sock < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            perror("accept() failed");
+static void* slipstream_client_accepter(void* arg) {
+    slipstream_client_ctx_t* ctx = arg;
+    while (!should_shutdown) {
+        int fd = accept(ctx->listen_sock, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
             break;
         }
-
-        char client_ip_str[INET_ADDRSTRLEN]; // Buffer for the IP address string
-
-        // Convert binary IP address to string representation
-        if (inet_ntop(AF_INET, &client_addr.sin_addr, client_ip_str, sizeof(client_ip_str)) == NULL) {
-            perror("inet_ntop failed");
-            close(client_sock); // Close socket if IP conversion fails
-            continue; // Or break, depending on desired error handling
-        }
-
-        // Convert port number from network byte order to host byte order
-        uint16_t client_port = ntohs(client_addr.sin_port);
-
-        // Print the connection details
-        DBG_PRINTF("Accepted connection from %s:%u on socket %d", client_ip_str, client_port, client_sock);
-        fprintf(stderr, "Client accepted local TCP connection: peer=%s:%u fd=%d\n",
-                client_ip_str, client_port, client_sock);
-        if (!args->client_ctx->ready || args->client_ctx->cnx == NULL) {
-            fprintf(stderr, "Client accepted local TCP connection while QUIC tunnel is not ready; fd=%d will wait\n",
-                    client_sock);
-        }
-        // --- End printing section ---
-
-        slipstream_client_stream_ctx_t* stream_ctx = slipstream_client_create_stream_ctx(args->client_ctx, client_sock);
-        if (stream_ctx == NULL) {
-            fprintf(stderr, "Could not initiate stream for %d\n", client_sock);
-            break;
-        }
-
-        stream_ctx->set_active = 1;
-
-        int ret = picoquic_wake_up_network_thread(args->thread_ctx);
-        if (ret != 0) {
-            fprintf(stderr, "accept: could not wake up network thread, ret = %d\n", ret);
-            pthread_exit(NULL);
-        }
-
-        DBG_PRINTF("[%lu:%d] accept: connection and wakeup", stream_ctx->stream_id, client_sock);
+        pthread_mutex_lock(&ctx->pending_lock);
+        if (ctx->pending_count < sizeof(ctx->pending) / sizeof(ctx->pending[0]))
+            ctx->pending[ctx->pending_count++] = fd;
+        else close(fd);
+        pthread_mutex_unlock(&ctx->pending_lock);
+        (void)picoquic_wake_up_network_thread(ctx->thread_ctx);
     }
-
-    free(args);
-    pthread_exit(NULL);
+    return NULL;
 }
 
 static int slipstream_client_send_all(int fd, const uint8_t* bytes, size_t length) {
@@ -2250,6 +1448,10 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
         return -1;
     }
 
+    if (cnx != client_ctx->cnx) {
+        if (fin_or_event != picoquic_callback_ready ||
+            !claim_connection(client_ctx, cnx, picoquic_current_time())) return 0;
+    }
     switch (fin_or_event) {
     case picoquic_callback_stream_data:
     case picoquic_callback_stream_fin:
@@ -2267,6 +1469,7 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
         if (length > 0) {
             slipstream_client_note_poll_activity(client_ctx);
             client_ctx->metrics_stream_data_bytes += length;
+            client_ctx->last_good = client_ctx->active_resolver_index;
             if (slipstream_client_send_all(stream_ctx->fd, bytes, length) != 0) {
                 if (errno == EPIPE) {
                     /* Connection closed */
@@ -2315,7 +1518,7 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
         DBG_PRINTF("%s", "Connection closed, reconnecting");
         fprintf(stderr, "Client QUIC %s received, reconnecting\n",
                 slipstream_client_event_name(fin_or_event));
-        slipstream_client_connection_lost(client_ctx);
+        client_ctx->reconnect_pending = true;
         break;
     case picoquic_callback_prepare_to_send:
         /* Active sending API */
@@ -2398,59 +1601,23 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
             memcpy(buffer, stack_buffer, (size_t)bytes_read);
         }
         break;
-    case picoquic_callback_almost_ready:
-        fprintf(stderr, "Client QUIC connection completed, almost ready\n");
-        break;
     case picoquic_callback_ready:
-        fprintf(stderr, "Client QUIC connection confirmed\n");
-        client_ctx->ready = true;
         slipstream_client_send_energy_policy(cnx, client_ctx);
-        client_ctx->reconnect_delay = 1000000;
-        client_ctx->connect_started_at = 0;
-        client_ctx->next_resolver_index = client_ctx->active_resolver_index;
-        char resolver_text[NI_MAXHOST + NI_MAXSERV + 8];
-        fprintf(stderr, "Client active resolver: index=%zu/%zu resolver=%s\n",
-                client_ctx->active_resolver_index + 1, client_ctx->server_address_count,
-                slipstream_format_sockaddr(&client_ctx->server_addresses[client_ctx->active_resolver_index].server_address,
-                                           resolver_text, sizeof(resolver_text)));
-        fprintf(stderr, "Client QUIC multipath: negotiated=%s paths=%d resolvers=%zu\n",
-                cnx->is_multipath_enabled ? "yes" : "no",
-                cnx->nb_paths,
-                client_ctx->server_address_count);
-        slipstream_client_log_path_event(cnx, 0, "primary ready");
-        if (cnx->path[0] != NULL) {
-            uint64_t active_path_id = cnx->path[0]->unique_path_id;
-            slipstream_client_record_resolver_path_id(client_ctx, client_ctx->active_resolver_index, active_path_id);
-            slipstream_client_apply_resolver_mtu(client_ctx, client_ctx->active_resolver_index,
-                                                 active_path_id, "applied");
-        }
-        picoquic_subscribe_to_quality_update(cnx, 0, SLIPSTREAM_RESOLVER_SELECTION_RTT_DELTA_US);
-        if (!client_ctx->energy_saving_multipath) {
-            slipstream_client_start_resolver_selection(client_ctx, cnx, picoquic_current_time());
-        }
-        slipstream_add_paths(client_ctx);
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
         break;
     case picoquic_callback_path_available:
-        slipstream_client_log_path_event(cnx, stream_id, "available");
-        slipstream_client_note_resolver_path_event(client_ctx, cnx, stream_id);
-        break;
-    case picoquic_callback_path_suspended:
-        slipstream_client_log_path_event(cnx, stream_id, "suspended");
+        client_ctx->next_health = 0;
         break;
     case picoquic_callback_path_deleted:
-        slipstream_client_forget_resolver_path(client_ctx, stream_id);
-        fprintf(stderr, "Client resolver path deleted: id=%llu\n", (unsigned long long)stream_id);
-        break;
-    case picoquic_callback_path_quality_changed:
-    {
-        uint64_t current_time = picoquic_current_time();
-        slipstream_client_note_resolver_path_event(client_ctx, cnx, stream_id);
-        if (slipstream_client_should_log_resolver_quality(client_ctx, cnx, stream_id, current_time)) {
-            slipstream_client_log_path_event(cnx, stream_id, "quality changed");
+        for (size_t i = 0; i < client_ctx->server_address_count; ++i) {
+            resolver_t* resolver = &client_ctx->resolvers[i];
+            if (resolver->path.id != stream_id) continue;
+            penalize(resolver, picoquic_current_time());
+            resolver->path = (resolver_path_t){ .id = SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN };
+            client_ctx->next_launch = client_ctx->next_probe = client_ctx->next_health = 0;
+            break;
         }
         break;
-    }
     case picoquic_callback_app_wakeup:
         if (client_ctx->ready && client_ctx->first_stream != NULL) {
             cnx->is_poll_requested = 1;
@@ -2496,7 +1663,7 @@ static int slipstream_connect(struct sockaddr_storage* server_address,
     }
 
     /* Document connection in client's context */
-    client_ctx->cnx = *cnx;
+
     /* Set the client callback context */
     picoquic_set_callback(*cnx, slipstream_client_callback, client_ctx);
     picoquic_enable_path_callbacks(*cnx, 1);
@@ -2504,9 +1671,8 @@ static int slipstream_connect(struct sockaddr_storage* server_address,
     ret = picoquic_start_client_cnx(*cnx);
     if (ret < 0) {
         fprintf(stderr, "Could not activate connection\n");
-        picoquic_delete_cnx(*cnx);
+        discard_connection(*cnx);
         *cnx = NULL;
-        client_ctx->cnx = NULL;
         return -1;
     }
 
@@ -2515,15 +1681,6 @@ static int slipstream_connect(struct sockaddr_storage* server_address,
     } else {
         picoquic_disable_keep_alive(*cnx);
     }
-
-    /* Printing out the initial CID, which is used to identify log files */
-    picoquic_connection_id_t icid = picoquic_get_initial_cnxid(*cnx);
-    DBG_PRINTF("%s", "Initial connection ID follows");
-    fprintf(stderr, "Client QUIC initial cid: ");
-    for (uint8_t i = 0; i < icid.id_len; i++) {
-        fprintf(stderr, "%02x", icid.id[i]);
-    }
-    fprintf(stderr, "\n");
 
     return ret;
 }
@@ -2558,7 +1715,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     /* Create config */
     picoquic_quic_config_t config;
     picoquic_config_init(&config);
-    config.nb_connections = 1;
+    config.nb_connections = SLIPSTREAM_MAX_RESOLVER_PATHS;
     // config.log_file = "-";
 #ifdef BUILD_LOGLIB
     config.qlog_dir = SLIPSTREAM_QLOG_DIR;
@@ -2584,7 +1741,6 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
 
     /* Create the QUIC context for the server */
     current_time = picoquic_current_time();
-    // one connection only, freed in slipstream_client_free_context on picoquic close callback
     slipstream_client_ctx_t client_ctx = {0};
     /* Create QUIC context */
     picoquic_quic_t* quic = picoquic_create_and_configure(&config, slipstream_client_callback, &client_ctx, current_time, NULL);
@@ -2612,67 +1768,16 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     client_ctx.metrics_enabled = metrics_enabled;
     client_ctx.metrics_started_at = current_time;
     slipstream_client_apply_power_profile(&client_ctx, power_profile);
-    client_ctx.reconnect_delay = 1000000;
-    client_ctx.next_resolver_index = 0;
-    client_ctx.resolver_probe_next_at = calloc(server_address_count, sizeof(*client_ctx.resolver_probe_next_at));
-    client_ctx.resolver_probe_delay = calloc(server_address_count, sizeof(*client_ctx.resolver_probe_delay));
-    client_ctx.resolver_path_ids = calloc(server_address_count, sizeof(*client_ctx.resolver_path_ids));
-    client_ctx.resolver_rtt_us = calloc(server_address_count, sizeof(*client_ctx.resolver_rtt_us));
-    client_ctx.resolver_sent = calloc(server_address_count, sizeof(*client_ctx.resolver_sent));
-    client_ctx.resolver_lost = calloc(server_address_count, sizeof(*client_ctx.resolver_lost));
-    client_ctx.resolver_last_sent = calloc(server_address_count, sizeof(*client_ctx.resolver_last_sent));
-    client_ctx.resolver_last_lost = calloc(server_address_count, sizeof(*client_ctx.resolver_last_lost));
-    client_ctx.resolver_loss_permille = calloc(server_address_count, sizeof(*client_ctx.resolver_loss_permille));
-    client_ctx.resolver_cwin = calloc(server_address_count, sizeof(*client_ctx.resolver_cwin));
-    client_ctx.resolver_sampled_at = calloc(server_address_count, sizeof(*client_ctx.resolver_sampled_at));
-    client_ctx.resolver_unhealthy_until = calloc(server_address_count, sizeof(*client_ctx.resolver_unhealthy_until));
-    client_ctx.resolver_quality_log_next_at = calloc(server_address_count, sizeof(*client_ctx.resolver_quality_log_next_at));
-    client_ctx.resolver_send_mtu = calloc(server_address_count, sizeof(*client_ctx.resolver_send_mtu));
-    client_ctx.resolver_mtu_adjusted_at = calloc(server_address_count, sizeof(*client_ctx.resolver_mtu_adjusted_at));
-    client_ctx.resolver_mtu_good_windows = calloc(server_address_count, sizeof(*client_ctx.resolver_mtu_good_windows));
-    client_ctx.resolver_rtt_ready = calloc(server_address_count, sizeof(*client_ctx.resolver_rtt_ready));
-    if (client_ctx.resolver_probe_next_at == NULL || client_ctx.resolver_probe_delay == NULL ||
-        client_ctx.resolver_path_ids == NULL || client_ctx.resolver_rtt_us == NULL ||
-        client_ctx.resolver_sent == NULL || client_ctx.resolver_lost == NULL ||
-        client_ctx.resolver_last_sent == NULL || client_ctx.resolver_last_lost == NULL ||
-        client_ctx.resolver_loss_permille == NULL || client_ctx.resolver_cwin == NULL ||
-        client_ctx.resolver_sampled_at == NULL ||
-        client_ctx.resolver_unhealthy_until == NULL || client_ctx.resolver_quality_log_next_at == NULL ||
-        client_ctx.resolver_send_mtu == NULL || client_ctx.resolver_mtu_adjusted_at == NULL ||
-        client_ctx.resolver_mtu_good_windows == NULL || client_ctx.resolver_rtt_ready == NULL) {
-        fprintf(stderr, "Could not allocate resolver probe state\n");
-        free(client_ctx.resolver_probe_next_at);
-        free(client_ctx.resolver_probe_delay);
-        free(client_ctx.resolver_path_ids);
-        free(client_ctx.resolver_rtt_us);
-        free(client_ctx.resolver_sent);
-        free(client_ctx.resolver_lost);
-        free(client_ctx.resolver_last_sent);
-        free(client_ctx.resolver_last_lost);
-        free(client_ctx.resolver_loss_permille);
-        free(client_ctx.resolver_cwin);
-        free(client_ctx.resolver_sampled_at);
-        free(client_ctx.resolver_unhealthy_until);
-        free(client_ctx.resolver_quality_log_next_at);
-        free(client_ctx.resolver_send_mtu);
-        free(client_ctx.resolver_mtu_adjusted_at);
-        free(client_ctx.resolver_mtu_good_windows);
-        free(client_ctx.resolver_rtt_ready);
+    client_ctx.last_good = SIZE_MAX;
+    client_ctx.resolvers = calloc(server_address_count, sizeof(*client_ctx.resolvers));
+    if (client_ctx.resolvers == NULL) {
         picoquic_free(quic);
         return -1;
     }
     for (size_t i = 0; i < server_address_count; i++) {
-        client_ctx.resolver_send_mtu[i] = client_query_payload_budget;
+        client_ctx.resolvers[i].send_mtu = client_query_payload_budget;
     }
-    slipstream_client_reset_paths(&client_ctx);
-
-    ret = slipstream_client_connect_next_resolver(quic, &client_ctx);
-    if (ret != 0) {
-        fprintf(stderr, "Could not connect to server, will retry\n");
-        client_ctx.reconnect_pending = true;
-        client_ctx.reconnect_at = picoquic_current_time();
-        ret = 0;
-    }
+    start_search(&client_ctx, current_time);
 
     // Create listening socket
     client_ctx.listen_sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -2743,16 +1848,11 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
 
     client_ctx.thread_ctx = &thread_ctx;
 
-    slipstream_client_accepter_args* args = malloc(sizeof(slipstream_client_accepter_args));
-    args->fd = client_ctx.listen_sock;
-    args->client_ctx = &client_ctx;
-    args->thread_ctx = &thread_ctx;
-
+    pthread_mutex_init(&client_ctx.pending_lock, NULL);
     pthread_t thread;
-    if (slipstream_create_detached_thread(&thread, slipstream_client_accepter, args,
-                                          SLIPSTREAM_THREAD_STACK_SMALL) != 0) {
-        perror("pthread_create() failed for thread");
-        free(args);
+    if (pthread_create(&thread, NULL, slipstream_client_accepter, &client_ctx) != 0) {
+        fprintf(stderr, "Could not start TCP accept thread\n");
+        return -1;
     }
 
     signal(SIGTERM, client_sighandler);
@@ -2763,29 +1863,17 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     slipstream_packet_loop(&thread_ctx);
     ret = thread_ctx.return_code;
     slipstream_client_report_metrics(&client_ctx);
+    should_shutdown = 1;
+    shutdown(client_ctx.listen_sock, SHUT_RDWR);
+    pthread_join(thread, NULL);
+    close(client_ctx.listen_sock);
+    drain_accepted(&client_ctx, true);
+    pthread_mutex_destroy(&client_ctx.pending_lock);
+    while (client_ctx.first_stream != NULL) slipstream_client_free_stream_ctx(&client_ctx, client_ctx.first_stream);
     slipstream_pollset_destroy(client_ctx.pollset);
-
-    /* And finish. */
-    fprintf(stderr, "Client exit, ret = %d\n", ret);
-
-    free(client_ctx.resolver_probe_next_at);
-    free(client_ctx.resolver_probe_delay);
-    free(client_ctx.resolver_path_ids);
-    free(client_ctx.resolver_rtt_us);
-    free(client_ctx.resolver_sent);
-    free(client_ctx.resolver_lost);
-    free(client_ctx.resolver_last_sent);
-    free(client_ctx.resolver_last_lost);
-    free(client_ctx.resolver_loss_permille);
-    free(client_ctx.resolver_cwin);
-    free(client_ctx.resolver_sampled_at);
-    free(client_ctx.resolver_unhealthy_until);
-    free(client_ctx.resolver_quality_log_next_at);
-    free(client_ctx.resolver_send_mtu);
-    free(client_ctx.resolver_mtu_adjusted_at);
-    free(client_ctx.resolver_mtu_good_windows);
-    free(client_ctx.resolver_rtt_ready);
     picoquic_free(quic);
-
+    free(client_ctx.resolvers);
+    free(client_domain_name);
+    client_domain_name = NULL;
     return ret;
 }

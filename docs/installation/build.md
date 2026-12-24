@@ -9,7 +9,7 @@ nav_order: 23
 To build slipstream locally on debian-based distros, you need the following dependencies installed:
 
 * meson
-* cmake
+* cmake 3.19 or newer (for the build-local picoquic path fix)
 * git
 * pkg-config
 * libssl-dev

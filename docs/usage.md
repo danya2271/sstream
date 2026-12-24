@@ -43,8 +43,33 @@ The client is placed inside the restricted network.
 
 ```shell
 $ slipstream-client \
-  --resolver-address=x.x.x.x:yy \ # Address of public DNS resolver or DHCP assigned resolver
+  --resolver=x.x.x.x:yy \
   --domain=test.com
+```
+
+Repeat `--resolver` to supply an ordered catalogue of same-family DNS endpoints.
+The client staggers QUIC handshakes by 160 ms, with a combined budget of six
+paths and in-flight probes. A silent candidate gets 3 seconds (10 seconds for a
+single candidate or a progressing handshake). Each failure cools down separately.
+The first confirmed connection owns the local streams. Other candidates must
+pass an independent handshake and QUIC path validation before being counted.
+Healthy paths share the session; replacing a path does not replay TCP data.
+If all paths stall under load, a fresh connection is needed and applications
+must reconnect any streams already assigned to the old connection.
+
+New peers advertise path IDs 0–5. Older servers may only negotiate three paths.
+Battery saving races at most two initial candidates and keeps one active path.
+`SSTREAM searching` and `SSTREAM ready index=N rtt_ms=M verified=K total=T` on
+stderr distinguish local port startup from a confirmed tunnel. N is one-based
+in the launch list; K counts recently verified paths, not additional backups.
+Neither event guarantees that the upstream application is reachable.
+
+Run the three-client regression test with Python 3.9+, OpenSSL and Linux user
+namespaces. It checks first-only and last-only reachability, plus simultaneous
+loss of three out of six working paths while retaining a single TCP stream:
+
+```sh
+unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts/test-resolver-pool.py build/slipstream-server build/slipstream-client'
 ```
 
 ### Power profiles and diagnostics

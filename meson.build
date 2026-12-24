@@ -83,6 +83,7 @@ picoquic_opts = cmake.subproject_options()
 picotls_source_dir = meson.project_source_root() / 'subprojects' / 'picoquic' / 'picotls'
 picoquic_release_c_flags = '-O2 -ffunction-sections -fdata-sections -fvisibility=hidden -fno-unwind-tables -fno-asynchronous-unwind-tables -fmerge-all-constants'
 picoquic_cmake_defines = [
+  {'CMAKE_PROJECT_picoquic_INCLUDE': meson.project_source_root() / 'scripts' / 'picoquic-paths.cmake'},
   {'CMAKE_INTERPROCEDURAL_OPTIMIZATION': 'ON'},
   {'PICOQUIC_FETCH_PTLS': 'ON'},
   {'BUILD_HTTP': 'OFF'},

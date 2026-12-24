@@ -78,7 +78,7 @@ static void slipstream_reset_slot(slot_t* slot) {
     slot->peer_addr.ss_family = 0;
     slot->local_addr.ss_family = 0;
     slot->cnx = NULL;
-    slot->path_id = -1;
+    slot->unique_path_id = UINT64_MAX;
     slot->response_payload_limit = 0;
 }
 
@@ -201,7 +201,9 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                 continue;
             }
             slot->cnx = last_cnx;
-            slot->path_id = last_path_id;
+            if (last_path_id >= 0 && last_path_id < last_cnx->nb_paths) {
+                slot->unique_path_id = last_cnx->path[last_path_id]->unique_path_id;
+            }
             nb_packet_received++;
 
             if (!param->is_client) {
@@ -232,7 +234,25 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                         slot->response_payload_limit < response_buffer_size) {
                         response_buffer_size = slot->response_payload_limit;
                     }
-                    ret = picoquic_prepare_packet_ex(slot->cnx, slot->path_id, loop_time,
+                    /* The sender compacts path[] before using the requested index.
+                     * Do that maintenance first, then resolve the stable id for
+                     * THIS reply (other slots can refer to the same connection). */
+                    picoquic_cnx_t* cnx = slot->cnx;
+                    if (cnx->path_demotion_needed) {
+                        uint64_t wake = UINT64_MAX;
+                        picoquic_delete_abandoned_paths(cnx, loop_time, &wake);
+                    }
+                    if (cnx->nb_paths == 0) {
+                        picoquic_connection_disconnect(cnx);
+                        continue;
+                    }
+                    int path = -1;
+                    if (slot->unique_path_id != UINT64_MAX) {
+                        path = picoquic_get_path_id_from_unique(cnx, slot->unique_path_id);
+                        if (path < 0 || cnx->path[path]->path_is_demoted ||
+                            cnx->path[path]->p_remote_cnxid == NULL) continue;
+                    }
+                    ret = picoquic_prepare_packet_ex(cnx, path, loop_time,
                         send_buffer, response_buffer_size, &send_length,
                         &peer_addr, &local_addr, &if_index, send_msg_ptr);
                 }

@@ -123,17 +123,25 @@ async def main(args, work):
     try:
         await asyncio.sleep(.2)
         assert server.returncode is None
-        async with target:
-            results = await asyncio.gather(*(
-                check_client(args.client, work, i, up) for i, up in
-                enumerate(({1}, {COUNT}, set(range(1, COUNT + 1))), 1)), return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+        results = await asyncio.gather(*(
+            check_client(args.client, work, i, up) for i, up in
+            enumerate(({1}, {COUNT}, set(range(1, COUNT + 1))), 1)), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
     finally:
+        # asyncio.Server.wait_closed waits for existing upstream sockets too.
+        # Stop the QUIC side first so it can release those sockets.
+        target.close()
         if server.returncode is None:
             server.terminate()
-        await asyncio.wait_for(server.wait(), 4)
+        try:
+            await asyncio.wait_for(server.wait(), 4)
+        except asyncio.TimeoutError:
+            server.kill()
+            await server.wait()
+            raise
+        await asyncio.wait_for(target.wait_closed(), 4)
     assert server.returncode == 0
 
 

@@ -28,6 +28,7 @@ typedef enum {
     SLIPSTREAM_POWER_LOW_LATENCY = 0,
     SLIPSTREAM_POWER_BALANCED = 1,
     SLIPSTREAM_POWER_BATTERY_SAVING = 2,
+    SLIPSTREAM_POWER_ADAPTIVE = 3,
 } slipstream_power_profile_t;
 
 typedef struct st_address_t {

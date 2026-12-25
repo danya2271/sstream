@@ -19,7 +19,7 @@ static void client_usage(const char* program) {
            "  -g, --gso[=BOOL]                 Enable GSO (default: false)\n"
            "  -d, --domain DOMAIN              Tunnel domain (required)\n"
            "  -t, --keep-alive-interval N      Keep-alive interval in ms (profile default; 0 disables)\n"
-           "  -p, --power-profile NAME         low-latency, balanced, or battery-saving\n"
+           "  -p, --power-profile NAME         adaptive (default), low-latency, balanced, or battery-saving\n"
            "      --metrics                    Print opt-in energy counters on exit\n"
            "  -h, --help                       Show this help\n"
            "  -v, --version                    Show version\n", program);
@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     int keep_alive_interval = 0;
     bool keep_alive_explicit = false;
     bool metrics_enabled = false;
-    slipstream_power_profile_t power_profile = SLIPSTREAM_POWER_BALANCED;
+    slipstream_power_profile_t power_profile = SLIPSTREAM_POWER_ADAPTIVE;
     const char* congestion_control = "dcubic";
     const char* domain = NULL;
     bool gso = false;
@@ -86,6 +86,11 @@ int main(int argc, char** argv) {
                 free(resolvers);
                 return 1;
             }
+            if (strcmp(value, "dcubic") != 0 && strcmp(value, "bbr") != 0) {
+                fprintf(stderr, "Invalid congestion control: %s\n", value);
+                free(resolvers);
+                return 1;
+            }
             congestion_control = value;
         } else if (slipstream_cli_match_option(argv[i], "domain", 'd', &value)) {
             domain = required_value(argc, argv, &i, value, argv[i]);
@@ -107,7 +112,9 @@ int main(int argc, char** argv) {
                 free(resolvers);
                 return 1;
             }
-            if (strcmp(value, "low-latency") == 0) {
+            if (strcmp(value, "adaptive") == 0) {
+                power_profile = SLIPSTREAM_POWER_ADAPTIVE;
+            } else if (strcmp(value, "low-latency") == 0) {
                 power_profile = SLIPSTREAM_POWER_LOW_LATENCY;
             } else if (strcmp(value, "balanced") == 0) {
                 power_profile = SLIPSTREAM_POWER_BALANCED;
@@ -147,7 +154,8 @@ int main(int argc, char** argv) {
 
     if (!keep_alive_explicit) {
         keep_alive_interval = power_profile == SLIPSTREAM_POWER_LOW_LATENCY ? 400 :
-            (power_profile == SLIPSTREAM_POWER_BATTERY_SAVING ? 0 : 1000);
+            (power_profile == SLIPSTREAM_POWER_BATTERY_SAVING ? 0 :
+             power_profile == SLIPSTREAM_POWER_ADAPTIVE ? 5000 : 1000);
     }
 
 #ifdef _WINDOWS

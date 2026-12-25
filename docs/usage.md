@@ -36,6 +36,15 @@ The server reserves connection-table capacity for 1,024 tunnel clients by
 default. Deployments that need a different limit can set
 `SLIPSTREAM_MAX_CONNECTIONS` to a value from 1 through 65,535.
 
+The server monitors nonblocking TCP sockets using epoll on Linux and poll
+elsewhere. Both peers advance QUIC stream credit as the local TCP socket
+accepts data. Output queues are limited to 128 KiB per stream and 64 MiB
+per process (not including kernel buffers or QUIC state). A queue allocation
+failure or 60 seconds without write progress resets only the affected stream.
+With an Adaptive peer the server also reduces response size independently on
+paths with persistent loss, then gradually restores it after clean intervals.
+The configured MTU and each DNS response's size budget still apply.
+
 #### Client
 
 The client is placed inside the restricted network.
@@ -74,12 +83,33 @@ unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts
 
 ### Power profiles and diagnostics
 
-The client supports three opt-in power profiles:
+The client supports four power profiles:
 
+* `adaptive` (default) targets one active path when idle, up to three for
+  interactive traffic and up to six after 8 KiB in a one-second window.
+  The bulk tier lasts eight seconds after the last qualifying activity;
+  twelve seconds without activity returns to one path. Slow or lossy paths
+  can remain on standby. These are limits, not guaranteed path counts.
+  The default keepalive is five seconds. A short 12 ms polling interval
+  after activity backs off on empty replies.
 * `low-latency` keeps short idle polling and the fastest resolver health checks.
 * `balanced` uses moderate idle backoff and resolver maintenance intervals.
 * `battery-saving` backs off empty polls, disables standby multipath probing by
   default, and keeps resolver failover available through a controlled reconnect.
+
+`--congestion-control` accepts `dcubic` (default) or `bbr`. Select a
+controller at launch; the client does not switch it during a session.
+`SSTREAM stats` on stderr reports the active path count separately from
+`verified`, the primary path's loss in parts per thousand and query MTU in
+bytes, interval TCP payload counters (`tx`, `rx`, `elapsed_ms`) and a list
+of `index:rtt_ms:loss` samples. Indices refer to the current launch only.
+
+To check the Adaptive transitions, slow receivers in both directions and
+eight concurrent echo streams on one session, run:
+
+```sh
+unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts/test-adaptive.py build/slipstream-server build/slipstream-client'
+```
 
 For a reproducible desktop baseline, enable counters explicitly:
 

@@ -8,8 +8,10 @@
 #ifdef BUILD_LOGLIB
 #include <autoqlog.h>
 #endif
-#include <pthread.h>
-#include <slipstream_pollset.h>
+#include <netinet/tcp.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#endif
 #include <signal.h>
 #include <stdbool.h>
 #include <arpa/nameser.h>
@@ -37,6 +39,8 @@
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+
+#include "slipstream_output.h"
 
 volatile sig_atomic_t should_shutdown = 0;
 
@@ -122,30 +126,40 @@ static uint32_t slipstream_server_max_connections(void) {
     return (uint32_t)parsed;
 }
 
-/* --- FIXED: Added ref_count to manage memory safety across threads --- */
+
 typedef struct st_slipstream_server_stream_ctx_t {
     struct st_slipstream_server_stream_ctx_t* next_stream;
     struct st_slipstream_server_stream_ctx_t* previous_stream;
     int fd;
-    int pipefd[2];
-    uint64_t stream_id;
-    volatile sig_atomic_t set_active;
-    volatile int poller_active;
-    volatile int summary_logged;
-    uint64_t bytes_to_upstream;
-    uint64_t bytes_from_upstream;
-    int ref_count; /* Reference counter for thread safety */
+    struct st_slipstream_server_ctx_t* owner;
+    slipstream_output_t out;
+    uint64_t stream_id, bytes_from_upstream;
+    short events;
+    bool connecting, reading, write_closed;
 } slipstream_server_stream_ctx_t;
+
+/* A path id survives path[] reordering. Never share loss windows or MTU
+ * ceilings between unrelated resolvers or different QUIC connections. */
+typedef struct {
+    uint64_t id, sent, lost, spurious;
+    size_t ceiling, cap;
+    unsigned bad, good;
+    bool initialized;
+} response_path_t;
 
 typedef struct st_slipstream_server_ctx_t {
     picoquic_cnx_t* cnx;
     slipstream_server_stream_ctx_t* first_stream;
-    picoquic_network_thread_ctx_t* thread_ctx;
-    slipstream_pollset_t* pollset;
+    int epoll_fd;
+    bool udp_registered;
+    uint64_t sweep_deadline;
     struct sockaddr_storage upstream_addr;
     uint8_t energy_policy[sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1 + 1 + 4];
     size_t energy_policy_length;
     bool energy_policy_received;
+    bool adaptive;
+    size_t response_limit;
+    response_path_t responses[PICOQUIC_NB_PATH_TARGET];
     struct st_slipstream_server_ctx_t* prev_ctx;
     struct st_slipstream_server_ctx_t* next_ctx;
 } slipstream_server_ctx_t;
@@ -182,65 +196,14 @@ static void slipstream_server_process_energy_policy(slipstream_server_ctx_t* ser
         ((uint32_t)server_ctx->energy_policy[budget_offset + 1] << 8) |
         ((uint32_t)server_ctx->energy_policy[budget_offset + 2] << 16) |
         ((uint32_t)server_ctx->energy_policy[budget_offset + 3] << 24);
-    if (profile > SLIPSTREAM_POWER_BATTERY_SAVING || budget_ms == 0) {
+    if (profile > SLIPSTREAM_POWER_ADAPTIVE || budget_ms == 0) {
         server_ctx->energy_policy_length = 0;
         return;
     }
     server_ctx->energy_policy_received = true;
+    server_ctx->adaptive = profile == SLIPSTREAM_POWER_ADAPTIVE;
     fprintf(stderr, "Server energy policy received: profile=%u idle-budget-ms=%u\n",
             profile, budget_ms);
-}
-
-/* Helper to retain context (increment ref count) */
-void slipstream_stream_retain(slipstream_server_stream_ctx_t* ctx) {
-    __sync_add_and_fetch(&ctx->ref_count, 1);
-}
-
-/* Helper to release context (decrement ref count and free if 0) */
-void slipstream_stream_release(slipstream_server_stream_ctx_t* ctx) {
-    if (__sync_sub_and_fetch(&ctx->ref_count, 1) == 0) {
-        // Only verify FDs are closed, but memory is freed here.
-        if (ctx->fd != -1) close(ctx->fd);
-        if (ctx->pipefd[0] != -1) close(ctx->pipefd[0]);
-        if (ctx->pipefd[1] != -1) close(ctx->pipefd[1]);
-        free(ctx);
-        // DBG_PRINTF("Stream context freed from memory", NULL);
-    }
-}
-
-static void slipstream_server_pollset_retain(void* item) {
-    slipstream_stream_retain((slipstream_server_stream_ctx_t*)item);
-}
-
-static void slipstream_server_pollset_release(void* item) {
-    slipstream_stream_release((slipstream_server_stream_ctx_t*)item);
-}
-
-static void slipstream_server_pollset_ready(void* callback_ctx, void* item) {
-    slipstream_server_ctx_t* server_ctx = callback_ctx;
-    slipstream_server_stream_ctx_t* stream_ctx = item;
-    if (stream_ctx->fd != -1) {
-        stream_ctx->set_active = 1;
-    }
-    __sync_lock_release(&stream_ctx->poller_active);
-    if (server_ctx->thread_ctx != NULL) {
-        (void)picoquic_wake_up_network_thread(server_ctx->thread_ctx);
-    }
-}
-
-static void slipstream_server_log_stream_summary(slipstream_server_stream_ctx_t* stream_ctx,
-                                                 const char* reason) {
-    if (!__sync_bool_compare_and_swap(&stream_ctx->summary_logged, 0, 1)) {
-        return;
-    }
-
-    SERVER_STREAM_LOG(
-        "Server stream closed: id=%llu fd=%d reason=%s client_to_upstream=%llu upstream_to_client=%llu\n",
-        (unsigned long long)stream_ctx->stream_id,
-        stream_ctx->fd,
-        reason,
-        (unsigned long long)stream_ctx->bytes_to_upstream,
-        (unsigned long long)stream_ctx->bytes_from_upstream);
 }
 
 ssize_t server_encode(void* slot_p, void* callback_ctx, unsigned char** dest_buf, const unsigned char* src_buf, size_t src_buf_len, size_t* segment_len, struct sockaddr_storage* peer_addr, struct sockaddr_storage* local_addr) {
@@ -446,127 +409,147 @@ ssize_t server_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
     return decoded_len;
 }
 
-slipstream_server_stream_ctx_t* slipstream_server_create_stream_ctx(slipstream_server_ctx_t* server_ctx,
-                                                                    uint64_t stream_id) {
-    slipstream_server_stream_ctx_t* stream_ctx = malloc(sizeof(slipstream_server_stream_ctx_t));
-
-    if (stream_ctx == NULL) {
-        DBG_PRINTF("Memory Error, cannot create stream", NULL);
-        return NULL;
-    }
-
-    memset(stream_ctx, 0, sizeof(slipstream_server_stream_ctx_t));
-    stream_ctx->stream_id = stream_id;
-    stream_ctx->ref_count = 1;
-
-    if (pipe(stream_ctx->pipefd) < 0) {
-        perror("pipe() failed");
-        free(stream_ctx);
-        return NULL;
-    }
-
-    /*
-     * Stream data is delivered by the QUIC/network thread to a worker through
-     * this pipe. The network thread must never wait for a slow or wedged
-     * upstream consumer: a full blocking pipe otherwise freezes DNS/QUIC
-     * processing for every connection. Preserve the blocking read side for
-     * the worker, but make the producer non-blocking and reset only the
-     * overloaded stream if its queue is full.
-     */
-    const int pipe_write_flags = fcntl(stream_ctx->pipefd[1], F_GETFL);
-    if (pipe_write_flags < 0 ||
-        fcntl(stream_ctx->pipefd[1], F_SETFL, pipe_write_flags | O_NONBLOCK) < 0) {
-        perror("fcntl() failed while configuring stream pipe");
-        close(stream_ctx->pipefd[0]);
-        close(stream_ctx->pipefd[1]);
-        free(stream_ctx);
-        return NULL;
-    }
-
-    int socket_family = server_ctx->upstream_addr.ss_family;
-    if (socket_family != AF_INET && socket_family != AF_INET6) {
-        socket_family = AF_INET;
-    }
-
-    int sock_fd = socket(socket_family, SOCK_STREAM, 0);
-    if (sock_fd < 0) {
-        perror("socket() failed");
-        close(stream_ctx->pipefd[0]);
-        close(stream_ctx->pipefd[1]);
-        free(stream_ctx);
-        return NULL;
-    }
-
-    struct timeval tv;
-    tv.tv_sec = 1800;
-    tv.tv_usec = 0;
-    if (setsockopt(sock_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv) < 0) {
-        perror("setsockopt failed");
-    }
-    if (setsockopt(sock_fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv) < 0) {
-        perror("setsockopt failed");
-    }
-
-    stream_ctx->fd = sock_fd;
-
-    if (server_ctx->first_stream == NULL) {
-        server_ctx->first_stream = stream_ctx;
-    } else {
-        stream_ctx->next_stream = server_ctx->first_stream;
-        stream_ctx->next_stream->previous_stream = stream_ctx;
-        server_ctx->first_stream = stream_ctx;
-    }
-
-    SERVER_STREAM_LOG("Server stream opened: id=%llu fd=%d\n",
-                      (unsigned long long)stream_id, sock_fd);
-
-    return stream_ctx;
+static int watch_upstream(slipstream_server_stream_ctx_t* stream) {
+    short events = stream->reading || stream->connecting ? 0 : POLLIN;
+    if (stream->connecting || stream->out.pending != 0) events |= POLLOUT;
+    if (stream->events == events) return 0;
+#ifdef __linux__
+    struct epoll_event event = {0};
+    event.data.ptr = stream;
+    if (events & POLLIN) event.events |= EPOLLIN;
+    if (events & POLLOUT) event.events |= EPOLLOUT;
+    int op = !events ? EPOLL_CTL_DEL : stream->events ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+    if (epoll_ctl(stream->owner->epoll_fd, op, stream->fd, &event) < 0) return -1;
+#endif
+    stream->events = events;
+    return 0;
 }
 
-/* FIXED: This function now unlinks the stream but does NOT necessarily free memory.
-   It closes FDs to signal threads to stop, then releases its reference. */
-static void slipstream_server_free_stream_context(slipstream_server_ctx_t* server_ctx,
-                                             slipstream_server_stream_ctx_t* stream_ctx,
-                                             const char* reason) {
-    slipstream_server_log_stream_summary(stream_ctx, reason);
+static slipstream_server_stream_ctx_t* slipstream_server_create_stream_ctx(
+    slipstream_server_ctx_t* server, uint64_t id) {
+    slipstream_server_stream_ctx_t* stream = calloc(1, sizeof(*stream));
+    if (stream == NULL) return NULL;
+    stream->owner = server;
+    stream->stream_id = id;
+    stream->fd = socket(server->upstream_addr.ss_family, SOCK_STREAM, 0);
+    if (stream->fd < 0) goto fail;
+    int flags = fcntl(stream->fd, F_GETFL);
+    if (flags < 0 || fcntl(stream->fd, F_SETFL, flags | O_NONBLOCK) < 0) goto fail;
+    int on = 1;
+    (void)setsockopt(stream->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    if (connect(stream->fd, (struct sockaddr*)&server->upstream_addr,
+                slipstream_sockaddr_len(&server->upstream_addr)) < 0) {
+        if (errno != EINPROGRESS) goto fail;
+        stream->connecting = true;
+        stream->out.deadline = picoquic_current_time() + 15000000;
+    }
+    if (watch_upstream(stream) != 0) goto fail;
+    stream->next_stream = server->first_stream;
+    if (stream->next_stream) stream->next_stream->previous_stream = stream;
+    server->first_stream = stream;
+    return stream;
+fail:
+    if (stream->fd >= 0) close(stream->fd);
+    free(stream);
+    return NULL;
+}
 
-    // 1. Unlink from the list so main thread ignores it from now on
-    if (stream_ctx->previous_stream != NULL) {
-        stream_ctx->previous_stream->next_stream = stream_ctx->next_stream;
-    }
-    if (stream_ctx->next_stream != NULL) {
-        stream_ctx->next_stream->previous_stream = stream_ctx->previous_stream;
-    }
-    if (server_ctx->first_stream == stream_ctx) {
-        server_ctx->first_stream = stream_ctx->next_stream;
-    }
+static void slipstream_server_free_stream_context(slipstream_server_ctx_t* server,
+        slipstream_server_stream_ctx_t* stream, const char* reason) {
+    SERVER_STREAM_LOG("Server stream closed: id=%llu reason=%s sent=%llu received=%llu\n",
+        (unsigned long long)stream->stream_id, reason, (unsigned long long)stream->out.delivered,
+        (unsigned long long)stream->bytes_from_upstream);
+    if (stream->previous_stream) stream->previous_stream->next_stream = stream->next_stream;
+    else server->first_stream = stream->next_stream;
+    if (stream->next_stream) stream->next_stream->previous_stream = stream->previous_stream;
+    picoquic_unlink_app_stream_ctx(server->cnx, stream->stream_id);
+    close(stream->fd); /* also removes this fd from epoll */
+    free_queue(&stream->out);
+    free(stream);
+}
 
-    if (server_ctx->cnx != NULL && stream_ctx->stream_id != UINT64_MAX) {
-        picoquic_unlink_app_stream_ctx(server_ctx->cnx, stream_ctx->stream_id);
-        stream_ctx->stream_id = UINT64_MAX;
-    }
+static void abort_upstream(slipstream_server_stream_ctx_t* stream, const char* reason) {
+    slipstream_server_ctx_t* server = stream->owner;
+    uint64_t id = stream->stream_id;
+    slipstream_server_free_stream_context(server, stream, reason);
+    (void)picoquic_stop_sending(server->cnx, id, SLIPSTREAM_FILE_CANCEL_ERROR);
+    (void)picoquic_reset_stream(server->cnx, id, SLIPSTREAM_FILE_CANCEL_ERROR);
+}
 
-    if (server_ctx->pollset != NULL) {
-        slipstream_pollset_remove(server_ctx->pollset, stream_ctx);
+static int forward_upstream(slipstream_server_stream_ctx_t* stream, const uint8_t* data, size_t length) {
+    if (stream->connecting) return length ? queue_bytes(&stream->out, data, length) : 0;
+    if (flush_tcp(&stream->out, stream->owner->cnx, stream->stream_id, stream->fd, data, length)) return -1;
+    if (stream->out.fin && !stream->out.pending && !stream->write_closed) {
+        stream->write_closed = true;
+        (void)shutdown(stream->fd, SHUT_WR);
     }
+    return watch_upstream(stream);
+}
 
-    // 2. Close FDs immediately to interrupt any blocking calls in threads
-    if (stream_ctx->fd != -1) {
-        close(stream_ctx->fd);
-        stream_ctx->fd = -1;
+static void upstream_ready(slipstream_server_stream_ctx_t* stream, bool readable) {
+    if (stream->connecting) {
+        int error = 0;
+        socklen_t len = sizeof(error);
+        if (getsockopt(stream->fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0 || error) {
+            abort_upstream(stream, "connect failed");
+            return;
+        }
+        stream->connecting = false;
+        stream->out.deadline = 0;
     }
+    if (readable && !stream->reading) {
+        stream->reading = true;
+        if (picoquic_mark_active_stream(stream->owner->cnx, stream->stream_id, 1, stream)) {
+            abort_upstream(stream, "stream unavailable");
+            return;
+        }
+    }
+    if (forward_upstream(stream, NULL, 0)) abort_upstream(stream, "upstream write failed");
+}
 
-    if (stream_ctx->pipefd[0] != -1) {
-        close(stream_ctx->pipefd[0]);
-        stream_ctx->pipefd[0] = -1;
+/* Called between packet batches. There is only one loop and one owner for
+ * each fd. No queued pointers outlive the batch or cross threads. */
+static int wait_upstream(slipstream_server_ctx_t* root, int udp) {
+#ifdef __linux__
+    if (!root->udp_registered) {
+        struct epoll_event event = { .events = EPOLLIN, .data.ptr = NULL };
+        if (epoll_ctl(root->epoll_fd, EPOLL_CTL_ADD, udp, &event) < 0) return -1;
+        root->udp_registered = true;
     }
-    if (stream_ctx->pipefd[1] != -1) {
-        close(stream_ctx->pipefd[1]);
-        stream_ctx->pipefd[1] = -1;
+    struct epoll_event events[64];
+    int count = epoll_wait(root->epoll_fd, events, 64, 1000);
+    if (count < 0) return errno == EINTR ? 0 : -1;
+    for (int i = 0; i < count; ++i) {
+        if (events[i].data.ptr) upstream_ready(events[i].data.ptr,
+            (events[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) != 0);
     }
-
-    // 3. Release main thread's reference.
-    slipstream_stream_release(stream_ctx);
+#else
+    size_t count = 1;
+    for (slipstream_server_ctx_t* c = root->next_ctx; c; c = c->next_ctx)
+        for (slipstream_server_stream_ctx_t* s = c->first_stream; s; s = s->next_stream)
+            if (s->events) count++;
+    struct pollfd* fds = calloc(count, sizeof(*fds));
+    slipstream_server_stream_ctx_t** streams = calloc(count, sizeof(*streams));
+    if (!fds || !streams) { free(fds); free(streams); return -1; }
+    fds[0] = (struct pollfd){ .fd = udp, .events = POLLIN };
+    size_t i = 1;
+    for (slipstream_server_ctx_t* c = root->next_ctx; c; c = c->next_ctx) {
+        for (slipstream_server_stream_ctx_t* s = c->first_stream; s; s = s->next_stream) {
+            if (!s->events) continue;
+            streams[i] = s;
+            fds[i++] = (struct pollfd){ .fd = s->fd, .events = s->events };
+        }
+    }
+    int ready = poll(fds, count, 1000);
+    int failed = ready < 0 && errno != EINTR;
+    if (ready > 0) for (i = 1; i < count; ++i) {
+        if (fds[i].revents) upstream_ready(streams[i], (fds[i].revents & (POLLIN|POLLERR|POLLHUP)) != 0);
+    }
+    free(streams);
+    free(fds);
+    if (failed) return -1;
+#endif
+    return 0;
 }
 
 static void slipstream_server_free_context(slipstream_server_ctx_t* server_ctx) {
@@ -583,40 +566,74 @@ static void slipstream_server_free_context(slipstream_server_ctx_t* server_ctx) 
     free(server_ctx);
 }
 
-void slipstream_server_mark_active_pass(slipstream_server_ctx_t* server_ctx) {
-    slipstream_server_stream_ctx_t* stream_ctx = server_ctx->first_stream;
-    while (stream_ctx != NULL) {
-        if (stream_ctx->set_active) {
-            stream_ctx->set_active = 0;
-            // Only mark active if FD is still valid (not closed)
-            if (stream_ctx->fd != -1) {
-                DBG_PRINTF("[stream_id=%d][fd=%d] activate: stream", stream_ctx->stream_id, stream_ctx->fd);
-                picoquic_mark_active_stream(server_ctx->cnx, stream_ctx->stream_id, 1, stream_ctx);
+static void update_response_limits(slipstream_server_ctx_t* server) {
+    picoquic_cnx_t* cnx = server->cnx;
+    if (!server->adaptive || cnx->cnx_state != picoquic_state_ready) return;
+    for (int pi = 0; pi < cnx->nb_paths; ++pi) {
+        picoquic_path_t* path = cnx->path[pi];
+        if (!path->challenge_verified || path->path_is_demoted) continue;
+        response_path_t* window = NULL;
+        for (size_t i = 0; i < PICOQUIC_NB_PATH_TARGET; ++i) {
+            response_path_t* candidate = &server->responses[i];
+            if (candidate->initialized && candidate->id == path->unique_path_id) {
+                window = candidate;
+                break;
             }
+            if (!candidate->initialized || picoquic_get_path_id_from_unique(cnx, candidate->id) < 0)
+                window = candidate;
         }
-        stream_ctx = stream_ctx->next_stream;
+        if (!window) continue;
+        uint64_t sent = picoquic_get_sequence_number(cnx, path, picoquic_packet_context_application);
+        uint64_t lost = path->nb_losses_found;
+        uint64_t spurious = path->nb_spurious;
+        if (!window->initialized || window->id != path->unique_path_id || sent < window->sent ||
+            lost < window->lost || spurious < window->spurious) {
+            *window = (response_path_t){ .id = path->unique_path_id, .initialized = true,
+                .sent = sent, .lost = lost, .spurious = spurious };
+            continue;
+        }
+        /* Only restore a size already demonstrated by QUIC PMTU discovery.
+         * The per-query EDNS/QNAME budget in the socket loop still applies. */
+        if (!window->cap)
+            window->ceiling = MIN((size_t)path->send_mtu, server->response_limit);
+        if (window->ceiling <= 512 || sent - window->sent < 32) continue;
+        uint64_t losses = lost - window->lost;
+        uint64_t reordered = spurious - window->spurious;
+        uint64_t permille = losses > reordered ? 1000 * (losses - reordered) / (sent - window->sent) : 0;
+        window->sent = sent;
+        window->lost = lost;
+        window->spurious = spurious;
+        window->bad = permille >= 120 ? window->bad + 1 : 0;
+        window->good = permille <= 20 ? window->good + 1 : 0;
+        size_t target = window->cap ? window->cap : window->ceiling;
+        if (window->bad >= 2) {
+            target = MAX(512u, target - target / 8);
+            window->bad = 0;
+        } else if (window->cap && window->good >= 5) {
+            target = MIN(window->ceiling, target + 32);
+            window->good = 0;
+        } else if (!window->cap) continue;
+        window->cap = target < window->ceiling ? target : 0;
+        if (path->send_mtu != target) {
+            SERVER_STREAM_LOG("Server response MTU path=%llu bytes=%zu loss_permille=%llu\n",
+                (unsigned long long)window->id, target, (unsigned long long)permille);
+            path->send_mtu = target;
+            path->send_mtu_max_tried = target;
+            path->mtu_probe_sent = 0;
+        }
     }
 }
 
 int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum cb_mode,
                                    void* callback_ctx, void* callback_arg) {
     slipstream_server_ctx_t* default_ctx = callback_ctx;
-    switch (cb_mode) {
-    case picoquic_packet_loop_wake_up:
-        if (callback_ctx == NULL) return 0;
-        slipstream_server_ctx_t* server_ctx = default_ctx->next_ctx;
-        while (server_ctx != NULL) {
-            slipstream_server_mark_active_pass(server_ctx);
-            server_ctx = server_ctx->next_ctx;
-        }
-        break;
-    case picoquic_packet_loop_before_select: {
+    if (cb_mode == picoquic_packet_loop_before_select) {
+        if (should_shutdown) return -1;
         /* DNS is request-driven: a cancelled handshake or vanished client
          * never calls prepare_packet again. Reap only between packet batches. */
-        static uint64_t next_sweep = 0;
         uint64_t now = picoquic_current_time();
-        if (now >= next_sweep) {
-            next_sweep = now + 1000000;
+        if (now >= default_ctx->sweep_deadline) {
+            default_ctx->sweep_deadline = now + 1000000;
             for (picoquic_cnx_t* c = picoquic_get_first_cnx(quic); c != NULL;) {
                 picoquic_cnx_t* next = picoquic_get_next_cnx(c);
                 uint64_t idle = c->idle_timeout;
@@ -627,187 +644,21 @@ int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
                 }
                 c = next;
             }
-        }
-        if (should_shutdown) {
-            picoquic_cnx_t* cnx = picoquic_get_first_cnx(quic);
-            bool has_unclosed = false;
-            while (cnx != NULL) {
-                if (cnx->cnx_state != picoquic_state_disconnected) {
-                    has_unclosed = true;
+            for (slipstream_server_ctx_t* c = default_ctx->next_ctx; c; c = c->next_ctx) {
+                update_response_limits(c);
+                for (slipstream_server_stream_ctx_t* s = c->first_stream; s;) {
+                    slipstream_server_stream_ctx_t* next = s->next_stream;
+                    if (s->out.deadline && now >= s->out.deadline) abort_upstream(s, "TCP timeout");
+                    s = next;
                 }
-                picoquic_close(cnx, 0);
-                if (cnx->cnx_state == picoquic_state_draining) {
-                    picoquic_connection_disconnect(cnx);
-                }
-                cnx = picoquic_get_next_cnx(cnx);
-            }
-            if (!has_unclosed) {
-                DBG_PRINTF("All connections closed, shutting down.", NULL);
-                return -1;
             }
         }
-    }
-    default:
-        break;
+        if (wait_upstream(default_ctx, ((picoquic_socket_ctx_t*)callback_arg)->fd) != 0) {
+            perror("SStream I/O wait");
+            return -1;
+        }
     }
     return 0;
-}
-
-static void slipstream_server_arm_poller(picoquic_cnx_t* cnx,
-                                         slipstream_server_ctx_t* server_ctx,
-                                         slipstream_server_stream_ctx_t* stream_ctx) {
-    (void)cnx;
-    if (!__sync_bool_compare_and_swap(&stream_ctx->poller_active, 0, 1)) {
-        return;
-    }
-    if (server_ctx->pollset == NULL ||
-        slipstream_pollset_add(server_ctx->pollset, stream_ctx->fd, stream_ctx) != 0) {
-        __sync_lock_release(&stream_ctx->poller_active);
-    }
-}
-
-static void slipstream_server_close_pipe_write_end(slipstream_server_stream_ctx_t* stream_ctx) {
-    if (stream_ctx->pipefd[1] != -1) {
-        close(stream_ctx->pipefd[1]);
-        stream_ctx->pipefd[1] = -1;
-    }
-}
-
-static void slipstream_server_wake_thread(picoquic_network_thread_ctx_t* thread_ctx,
-                                          slipstream_server_stream_ctx_t* stream_ctx,
-                                          const char* reason) {
-    if (thread_ctx == NULL) {
-        return;
-    }
-
-    stream_ctx->set_active = 1;
-    int wake_ret = picoquic_wake_up_network_thread(thread_ctx);
-    if (wake_ret != 0) {
-        fprintf(stderr, "Server stream wakeup failed after %s: stream=%llu ret=%d\n",
-                reason, (unsigned long long)stream_ctx->stream_id, wake_ret);
-    }
-}
-
-static void slipstream_server_wake_stream(slipstream_server_ctx_t* server_ctx,
-                                          slipstream_server_stream_ctx_t* stream_ctx,
-                                          const char* reason) {
-    slipstream_server_wake_thread(server_ctx == NULL ? NULL : server_ctx->thread_ctx, stream_ctx, reason);
-}
-
-typedef struct st_slipstream_io_copy_args {
-    int pipe;
-    int socket;
-    uint64_t stream_id;
-    picoquic_network_thread_ctx_t* thread_ctx;
-    struct sockaddr_storage upstream_addr;
-    slipstream_server_stream_ctx_t* stream_ctx;
-} slipstream_io_copy_args;
-
-static int slipstream_write_all(int fd, const uint8_t* bytes, size_t length) {
-    size_t offset = 0;
-    while (offset < length) {
-        ssize_t bytes_written = write(fd, bytes + offset, length - offset);
-        if (bytes_written > 0) {
-            offset += (size_t)bytes_written;
-            continue;
-        }
-        if (bytes_written < 0 && errno == EINTR) {
-            continue;
-        }
-        return -1;
-    }
-    return 0;
-}
-
-void* slipstream_io_copy(void* arg) {
-    char buffer[65535];
-    slipstream_io_copy_args* args = arg;
-    int pipe = args->pipe;
-    int socket = args->socket;
-    uint64_t stream_id = args->stream_id;
-    slipstream_server_stream_ctx_t* stream_ctx = args->stream_ctx;
-
-    if (connect(socket, (struct sockaddr*)&args->upstream_addr,
-                slipstream_sockaddr_len(&args->upstream_addr)) < 0) {
-        // Connection failed, close stream
-        char upstream_text[NI_MAXHOST + NI_MAXSERV + 8];
-        fprintf(stderr, "Server upstream connect failed: stream=%llu target=%s error=%s (%d)\n",
-                (unsigned long long)stream_id,
-                slipstream_format_sockaddr(&args->upstream_addr, upstream_text, sizeof(upstream_text)),
-                strerror(errno), errno);
-        slipstream_server_wake_thread(args->thread_ctx, stream_ctx, "upstream connect failure");
-        slipstream_stream_release(stream_ctx);
-        free(args);
-        return NULL;
-    }
-
-    DBG_PRINTF("[%lu:%d] setup pipe done", stream_ctx->stream_id, stream_ctx->fd);
-    char upstream_text[NI_MAXHOST + NI_MAXSERV + 8];
-    SERVER_STREAM_LOG("Server upstream connected: stream=%llu target=%s fd=%d\n",
-                      (unsigned long long)stream_id,
-                      slipstream_format_sockaddr(&args->upstream_addr, upstream_text, sizeof(upstream_text)),
-                      socket);
-    stream_ctx->set_active = 1;
-    int ret = picoquic_wake_up_network_thread(args->thread_ctx);
-    if (ret != 0) {
-        fprintf(stderr, "Server upstream wakeup failed: stream=%llu ret=%d\n",
-                (unsigned long long)stream_id, ret);
-    }
-    DBG_PRINTF("[stream_id=%d][fd=%d] wakeup", stream_ctx->stream_id, socket);
-
-    bool input_fin = false;
-    bool upstream_send_failed = false;
-    while (1) {
-        // Read from pipe (data coming from QUIC)
-        ssize_t bytes_read = read(pipe, buffer, sizeof(buffer));
-
-        if (bytes_read == 0) {
-            input_fin = true;
-            break;
-        }
-        if (bytes_read < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-
-        char *p = buffer;
-        ssize_t remaining = bytes_read;
-
-        while (remaining > 0) {
-            // Write to TCP socket (backend)
-            // If socket is closed by main thread, this will fail with EBADF
-            ssize_t bytes_written = send(socket, p, remaining, MSG_NOSIGNAL);
-            if (bytes_written < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                fprintf(stderr, "Server upstream send failed: stream=%llu error=%s (%d)\n",
-                        (unsigned long long)stream_id, strerror(errno), errno);
-                upstream_send_failed = true;
-                slipstream_server_wake_thread(args->thread_ctx, stream_ctx, "upstream send failure");
-                goto cleanup; // Exit loop on error
-            }
-            __sync_add_and_fetch(&stream_ctx->bytes_to_upstream, (uint64_t)bytes_written);
-            remaining -= bytes_written;
-            p += bytes_written;
-        }
-    }
-
-cleanup:
-    if (input_fin && stream_ctx->fd != -1) {
-        (void)shutdown(socket, SHUT_WR);
-        slipstream_server_wake_thread(args->thread_ctx, stream_ctx, "client stream fin");
-    } else if (!upstream_send_failed && stream_ctx->fd != -1) {
-        slipstream_server_wake_thread(args->thread_ctx, stream_ctx, "upstream copy stop");
-    }
-    SERVER_STREAM_LOG("Server upstream copy stopped: stream=%llu fd=%d\n",
-                      (unsigned long long)stream_id, socket);
-    // Release context reference held by this thread
-    slipstream_stream_release(stream_ctx);
-    free(args);
-    return NULL;
 }
 
 int slipstream_server_callback(picoquic_cnx_t* cnx,
@@ -817,15 +668,15 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
     slipstream_server_ctx_t* server_ctx = (slipstream_server_ctx_t*)callback_ctx;
     slipstream_server_stream_ctx_t* stream_ctx = (slipstream_server_stream_ctx_t*)v_stream_ctx;
 
-    if (callback_ctx == NULL || callback_ctx == picoquic_get_default_callback_context(picoquic_get_quic_ctx(cnx))) {
+    if (callback_ctx == NULL) return 0;
+    if (callback_ctx == picoquic_get_default_callback_context(picoquic_get_quic_ctx(cnx))) {
         server_ctx = (slipstream_server_ctx_t*)malloc(sizeof(slipstream_server_ctx_t));
         if (server_ctx == NULL) {
             picoquic_close(cnx, PICOQUIC_ERROR_MEMORY);
             return -1;
         }
         slipstream_server_ctx_t* d_ctx = picoquic_get_default_callback_context(picoquic_get_quic_ctx(cnx));
-        if (d_ctx != NULL) memcpy(server_ctx, d_ctx, sizeof(slipstream_server_ctx_t));
-        else memset(server_ctx, 0, sizeof(slipstream_server_ctx_t));
+        *server_ctx = *d_ctx;
         server_ctx->cnx = cnx;
         picoquic_set_callback(cnx, slipstream_server_callback, server_ctx);
         if (d_ctx->next_ctx != NULL) d_ctx->next_ctx->prev_ctx = server_ctx;
@@ -859,6 +710,10 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
                 }
                 return 0;
             }
+            /* Late frames after EOF or a failed connect cannot reopen TCP.
+             * Do not cancel the response while its FIN is still in flight. */
+            picoquic_stream_head_t* head = picoquic_find_stream(cnx, stream_id);
+            if (!head || head->fin_sent || head->reset_requested) return 0;
             stream_ctx = slipstream_server_create_stream_ctx(server_ctx, stream_id);
             if (stream_ctx == NULL || picoquic_set_app_stream_ctx(cnx, stream_id, stream_ctx) != 0) {
                 if (stream_ctx != NULL) {
@@ -867,64 +722,11 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
                 (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
                 return 0;
             }
-
-            slipstream_io_copy_args* args = malloc(sizeof(slipstream_io_copy_args));
-            if (args == NULL) {
-                fprintf(stderr, "Server stream setup failed: id=%llu error=out of memory\n",
-                        (unsigned long long)stream_id);
-                slipstream_server_free_stream_context(server_ctx, stream_ctx, "worker allocation failure");
-                (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                return 0;
-            }
-            args->pipe = stream_ctx->pipefd[0];
-            args->socket = stream_ctx->fd;
-            args->stream_id = stream_ctx->stream_id;
-            args->thread_ctx = server_ctx->thread_ctx;
-            memcpy(&args->upstream_addr, &server_ctx->upstream_addr, sizeof(args->upstream_addr));
-            args->stream_ctx = stream_ctx;
-
-            // Retain context for the new thread
-            slipstream_stream_retain(stream_ctx);
-
-            pthread_t thread;
-            if (slipstream_create_detached_thread(&thread, slipstream_io_copy, args,
-                                                  SLIPSTREAM_THREAD_STACK_IO) != 0) {
-                perror("pthread_create() failed for thread1");
-                free(args);
-                slipstream_stream_release(stream_ctx);
-                slipstream_server_free_stream_context(server_ctx, stream_ctx, "worker creation failure");
-                (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                return 0;
-            }
         }
-
-        if (length > 0) {
-            // Check if pipe is still valid
-            if (stream_ctx->pipefd[1] != -1) {
-                if (slipstream_write_all(stream_ctx->pipefd[1], bytes, length) != 0) {
-                    /* A full non-blocking pipe means this stream's upstream
-                     * worker is not consuming data. Do not let it stall the
-                     * shared QUIC packet loop; terminate this stream instead.
-                     */
-                    fprintf(stderr, "Server stream pipe write failed: id=%llu fd=%d error=%s (%d)\n",
-                            (unsigned long long)stream_id, stream_ctx->fd, strerror(errno), errno);
-                    slipstream_server_free_stream_context(server_ctx, stream_ctx, "upstream backpressure");
-                    (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_FILE_CANCEL_ERROR);
-                    return 0;
-                }
-            }
-        }
-        if (fin_or_event == picoquic_callback_stream_fin) {
-            SERVER_STREAM_LOG("Server stream finished: id=%llu fd=%d\n",
-                              (unsigned long long)stream_id, stream_ctx == NULL ? -1 : stream_ctx->fd);
-            if (stream_ctx != NULL) {
-                slipstream_server_close_pipe_write_end(stream_ctx);
-                slipstream_server_wake_stream(server_ctx, stream_ctx, "client stream fin");
-            }
-        }
+        if (fin_or_event == picoquic_callback_stream_fin) stream_ctx->out.fin = true;
+        if (forward_upstream(stream_ctx, bytes, length)) abort_upstream(stream_ctx, "TCP queue or send failure");
         break;
     case picoquic_callback_stop_sending:
-        picoquic_reset_stream(cnx, stream_id, 0);
     case picoquic_callback_stream_reset:
         if (stream_ctx != NULL) {
             SERVER_STREAM_LOG("Server stream reset: id=%llu fd=%d\n",
@@ -937,85 +739,38 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
     case picoquic_callback_close:
     case picoquic_callback_application_close: {
         fprintf(stderr, "Server QUIC %s received\n", slipstream_server_event_name(fin_or_event));
-        picoquic_network_thread_ctx_t* thread_ctx = server_ctx == NULL ? NULL : server_ctx->thread_ctx;
-        if (server_ctx != NULL) {
-            slipstream_server_free_context(server_ctx);
-        }
         picoquic_set_callback(cnx, NULL, NULL);
-        picoquic_close(cnx, 0);
-        if (thread_ctx != NULL) {
-            picoquic_wake_up_network_thread(thread_ctx);
+        slipstream_server_free_context(server_ctx);
+        break;
+    }
+    case picoquic_callback_prepare_to_send: {
+        if (!stream_ctx || !length) {
+            (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, stream_ctx != NULL);
+            break;
+        }
+        uint8_t data[PICOQUIC_MAX_PACKET_SIZE];
+        ssize_t n;
+        do {
+            n = recv(stream_ctx->fd, data, MIN(length, sizeof(data)), MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0) {
+            uint8_t* buffer = picoquic_provide_stream_data_buffer(bytes, (size_t)n, 0, 1);
+            if (!buffer) return -1;
+            memcpy(buffer, data, (size_t)n);
+            stream_ctx->bytes_from_upstream += (size_t)n;
+        } else if (n == 0) {
+            (void)picoquic_provide_stream_data_buffer(bytes, 0, 1, 0);
+            slipstream_server_free_stream_context(server_ctx, stream_ctx, "upstream eof");
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
+            stream_ctx->reading = false;
+            if (watch_upstream(stream_ctx)) abort_upstream(stream_ctx, "watch failed");
+        } else {
+            (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
+            abort_upstream(stream_ctx, "read failed");
         }
         break;
     }
-    case picoquic_callback_prepare_to_send:
-        if (stream_ctx != NULL && stream_ctx->fd != -1) {
-            int length_available;
-            ret = ioctl(stream_ctx->fd, FIONREAD, &length_available);
-            if (ret < 0) {
-                (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                break;
-            }
-            ret = 0;
-
-            size_t length_to_read = MIN((size_t)length, (size_t)length_available);
-            if (length_to_read == 0) {
-                char a;
-                errno = 0;
-                ssize_t bytes_read = recv(stream_ctx->fd, &a, 1, MSG_PEEK | MSG_DONTWAIT);
-                if (bytes_read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
-                    slipstream_server_arm_poller(cnx, server_ctx, stream_ctx);
-                    return 0;
-                }
-                if (bytes_read == 0) {
-                    SERVER_STREAM_LOG("Server upstream closed connection: stream=%llu fd=%d\n",
-                                      (unsigned long long)stream_id, stream_ctx->fd);
-                    (void)picoquic_provide_stream_data_buffer(bytes, 0, 1, 0);
-                    slipstream_server_free_stream_context(server_ctx, stream_ctx, "upstream eof");
-                    return 0;
-                }
-                if (bytes_read > 0) {
-                    (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 1);
-                    break;
-                }
-                if (bytes_read < 0) {
-                    fprintf(stderr, "Server upstream peek failed: stream=%llu fd=%d error=%s (%d)\n",
-                            (unsigned long long)stream_id, stream_ctx->fd, strerror(errno), errno);
-                    (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                }
-                return 0;
-            }
-
-            uint8_t stack_buffer[PICOQUIC_MAX_PACKET_SIZE];
-            if (length_to_read > sizeof(stack_buffer)) {
-                length_to_read = sizeof(stack_buffer);
-            }
-            ssize_t bytes_read = recv(stream_ctx->fd, stack_buffer, length_to_read, MSG_DONTWAIT);
-            if (bytes_read == 0) {
-                SERVER_STREAM_LOG("Server upstream closed while reading: stream=%llu fd=%d\n",
-                                  (unsigned long long)stream_id, stream_ctx->fd);
-                (void)picoquic_provide_stream_data_buffer(bytes, 0, 1, 0);
-                slipstream_server_free_stream_context(server_ctx, stream_ctx, "upstream eof");
-                return 0;
-            }
-            if (bytes_read < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
-                    slipstream_server_arm_poller(cnx, server_ctx, stream_ctx);
-                    return 0;
-                }
-                fprintf(stderr, "Server upstream read failed: stream=%llu fd=%d error=%s (%d)\n",
-                        (unsigned long long)stream_id, stream_ctx->fd, strerror(errno), errno);
-                (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                return 0;
-            }
-            __sync_add_and_fetch(&stream_ctx->bytes_from_upstream, (uint64_t)bytes_read);
-            uint8_t* buffer = picoquic_provide_stream_data_buffer(bytes, (size_t)bytes_read, 0, 1);
-            if (buffer == NULL) break;
-            memcpy(buffer, stack_buffer, (size_t)bytes_read);
-        }
-        break;
     case picoquic_callback_almost_ready:
         fprintf(stderr, "Server QUIC connection almost ready\n");
         break;
@@ -1053,6 +808,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
         fprintf(stderr, "Server MTU %d is too large for DNS TXT responses; using %d\n", mtu, SLIPSTREAM_SERVER_MTU_MAX);
         mtu = SLIPSTREAM_SERVER_MTU_MAX;
     }
+    default_context.response_limit = (size_t)mtu;
     const int initial_mtu = mtu < SLIPSTREAM_SERVER_MTU_INITIAL ? mtu : SLIPSTREAM_SERVER_MTU_INITIAL;
     const int mtu_probe_ceiling = mtu + (listen_ipv6 ? 48 : 28);
 
@@ -1102,6 +858,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     picoquic_quic_t* quic = picoquic_create_and_configure(&config, slipstream_server_callback, &default_context, current_time, NULL);
     if (quic == NULL) return -1;
 
+    quic->default_tp.initial_max_stream_data_bidi_remote = STREAM_WINDOW;
     quic->default_tp.initial_max_path_id = SLIPSTREAM_MAX_RESOLVER_PATHS - 1;
     picoquic_set_cookie_mode(quic, 0);
     picoquic_set_default_priority(quic, 2);
@@ -1131,20 +888,13 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     thread_ctx.loop_callback = slipstream_server_sockloop_callback;
     thread_ctx.loop_callback_ctx = &default_context;
 
-    const slipstream_pollset_ops_t pollset_ops = {
-        .retain = slipstream_server_pollset_retain,
-        .release = slipstream_server_pollset_release,
-        .ready = slipstream_server_pollset_ready,
-    };
-    default_context.pollset = slipstream_pollset_create(&pollset_ops, &default_context);
-    if (default_context.pollset == NULL) {
-        fprintf(stderr, "Could not create shared TCP pollset\n");
+#ifdef __linux__
+    default_context.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (default_context.epoll_fd < 0) {
         picoquic_free(quic);
         return -1;
     }
-
-    picoquic_open_network_wake_up(&thread_ctx, &ret);
-    default_context.thread_ctx = &thread_ctx;
+#endif
 
     signal(SIGTERM, server_sighandler);
 #ifdef SIGPIPE
@@ -1154,6 +904,9 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     ret = thread_ctx.return_code;
 
     picoquic_free(quic);
-    slipstream_pollset_destroy(default_context.pollset);
+#ifdef __linux__
+    close(default_context.epoll_fd);
+#endif
+    free(server_domain_name);
     return ret;
 }

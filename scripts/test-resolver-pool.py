@@ -64,7 +64,7 @@ async def check_client(binary, work, case, available):
         args.extend(['--resolver', f'{addr}:18553'])
     with log.open('wb') as output:
         process = await asyncio.create_subprocess_exec(
-            binary, '--domain', DOMAIN, '--tcp-listen-port', str(port), *args,
+            binary, '--power-profile', 'balanced', '--domain', DOMAIN, '--tcp-listen-port', str(port), *args,
             stdout=output, stderr=subprocess.STDOUT)
     try:
         started = loop.time()

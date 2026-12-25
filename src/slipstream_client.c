@@ -37,6 +37,8 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+#include "slipstream_output.h"
+
 volatile sig_atomic_t should_shutdown = 0;
 
 void client_sighandler(int signum) {
@@ -120,6 +122,7 @@ typedef struct {
     uint64_t cwin;
     uint8_t bad_windows;
     bool verified;
+    bool slow;
 } resolver_path_t;
 
 typedef struct {
@@ -147,6 +150,8 @@ typedef struct st_slipstream_client_stream_ctx_t {
     volatile sig_atomic_t set_active;
     volatile int poller_active;
     int ref_count;
+    slipstream_output_t out;
+    uint64_t retry_write;
 } slipstream_client_stream_ctx_t;
 
 typedef struct st_slipstream_client_ctx_t {
@@ -174,6 +179,16 @@ typedef struct st_slipstream_client_ctx_t {
     uint64_t last_progress;
     uint64_t demand_since;
     uint64_t last_status;
+    uint64_t last_activity;
+    uint64_t burst_until;
+    uint64_t traffic_window;
+    uint64_t traffic_bytes;
+    uint64_t bulk_until;
+    uint64_t tx_bytes;
+    uint64_t report_tx;
+    uint64_t report_rx;
+    size_t path_budget;
+    size_t available_count;
     size_t last_good;
     pthread_mutex_t pending_lock;
     int pending[64];
@@ -209,6 +224,8 @@ static const uint32_t client_response_mtu_max = SLIPSTREAM_CLIENT_RESPONSE_MTU_M
 
 static const char* slipstream_power_profile_name(slipstream_power_profile_t profile) {
     switch (profile) {
+    case SLIPSTREAM_POWER_ADAPTIVE:
+        return "adaptive";
     case SLIPSTREAM_POWER_LOW_LATENCY:
         return "low-latency";
     case SLIPSTREAM_POWER_BATTERY_SAVING:
@@ -235,6 +252,12 @@ static void slipstream_client_apply_power_profile(slipstream_client_ctx_t* clien
         client_ctx->active_poll_interval_max_us = 5000000;
         client_ctx->resolver_health_interval_us = 10000000;
         client_ctx->resolver_reselection_interval_us = 120000000;
+        break;
+    case SLIPSTREAM_POWER_ADAPTIVE:
+        client_ctx->active_poll_interval_min_us = 50000;
+        client_ctx->active_poll_interval_max_us = 2000000;
+        client_ctx->resolver_health_interval_us = 1000000;
+        client_ctx->resolver_reselection_interval_us = 15000000;
         break;
     case SLIPSTREAM_POWER_BALANCED:
     default:
@@ -341,6 +364,7 @@ static void slipstream_client_set_query_mtu(picoquic_quic_t* quic, size_t query_
     picoquic_set_mtu_max(quic, (uint32_t)query_mtu);
     picoquic_set_initial_send_mtu(quic, (uint32_t)query_mtu, (uint32_t)query_mtu);
     slipstream_client_advertise_response_mtu(quic);
+    quic->default_tp.initial_max_stream_data_bidi_local = STREAM_WINDOW;
 }
 
 static void slipstream_client_use_legacy_queries(slipstream_client_ctx_t* client_ctx) {
@@ -442,9 +466,28 @@ static void slipstream_client_send_energy_policy(picoquic_cnx_t* cnx,
     }
 }
 
+/* A new request gets a short response window. Upload packets alone must
+ * not keep generating polls; empty replies immediately restore backoff. */
+static void record_traffic(slipstream_client_ctx_t* ctx, size_t length, bool upload) {
+    if (upload) ctx->tx_bytes += length;
+    if (ctx->power_profile != SLIPSTREAM_POWER_ADAPTIVE) return;
+    uint64_t now = picoquic_current_time();
+    if (now >= ctx->traffic_window) {
+        ctx->traffic_window = now + 1000000;
+        ctx->traffic_bytes = 0;
+    }
+    ctx->traffic_bytes += length;
+    if (ctx->traffic_bytes >= 8192) ctx->bulk_until = now + 8000000;
+    ctx->last_activity = now;
+}
+
 static void slipstream_client_note_poll_activity(slipstream_client_ctx_t* client_ctx) {
     if (client_ctx != NULL) {
         client_ctx->active_poll_interval_us = client_ctx->active_poll_interval_min_us;
+        if (client_ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
+            client_ctx->last_activity = picoquic_current_time();
+            client_ctx->burst_until = client_ctx->last_activity + 200000;
+        }
         if (client_ctx->cnx != NULL) {
             picoquic_set_app_wake_time(client_ctx->cnx,
                 picoquic_current_time() + client_ctx->active_poll_interval_min_us);
@@ -749,6 +792,7 @@ static void slipstream_client_free_stream_ctx(slipstream_client_ctx_t* client_ct
         stream_ctx->fd = -1;
     }
 
+    free_queue(&stream_ctx->out);
     slipstream_client_stream_release(stream_ctx);
 }
 
@@ -765,6 +809,8 @@ static void slipstream_client_schedule_active_poll(slipstream_client_ctx_t* clie
         interval = client_ctx->active_poll_interval_min_us;
         client_ctx->active_poll_interval_us = interval;
     }
+    if (current_time < client_ctx->burst_until && interval == client_ctx->active_poll_interval_min_us)
+        interval = 12000;
     const uint64_t next_poll = current_time + interval;
     if (client_ctx->cnx->app_wake_time == 0 || client_ctx->cnx->app_wake_time > next_poll) {
         picoquic_set_app_wake_time(client_ctx->cnx, next_poll);
@@ -1021,6 +1067,21 @@ static void report_status(slipstream_client_ctx_t* ctx, uint64_t now) {
     fprintf(stderr, "SSTREAM ready index=%zu rtt_ms=%llu verified=%zu total=%zu\n",
             ctx->active_resolver_index + 1, (unsigned long long)((path->rtt + 999) / 1000),
             ctx->verified_count, ctx->server_address_count);
+    fprintf(stderr, "SSTREAM stats active=%zu loss=%llu mtu=%zu tx=%llu rx=%llu elapsed_ms=%llu paths=",
+            ctx->available_count, (unsigned long long)path->loss_permille,
+            ctx->resolvers[ctx->active_resolver_index].send_mtu,
+            (unsigned long long)(ctx->tx_bytes - ctx->report_tx),
+            (unsigned long long)(ctx->metrics_stream_data_bytes - ctx->report_rx),
+            (unsigned long long)(elapsed(now, ctx->last_status) / 1000));
+    for (size_t i = 0; i < ctx->server_address_count; ++i) {
+        resolver_path_t* sample = &ctx->resolvers[i].path;
+        if (sample->verified && elapsed(now, sample->last_rx) <= SLIPSTREAM_RESOLVER_SAMPLE_STALE_US)
+            fprintf(stderr, "%zu:%llu:%llu,", i+1, (unsigned long long)((sample->rtt+999)/1000),
+                    (unsigned long long)sample->loss_permille);
+    }
+    fputc('\n', stderr);
+    ctx->report_tx = ctx->tx_bytes;
+    ctx->report_rx = ctx->metrics_stream_data_bytes;
     ctx->last_status = now;
 }
 
@@ -1041,7 +1102,13 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->reconnect_pending = false;
     ctx->energy_policy_sent = false;
     ctx->next_launch = now;
-    ctx->verified_count = 0;
+    ctx->verified_count = ctx->available_count = 0;
+    ctx->last_activity = ctx->burst_until = ctx->bulk_until = 0;
+    ctx->traffic_window = ctx->traffic_bytes = 0;
+    ctx->path_budget = SLIPSTREAM_MAX_RESOLVER_PATHS;
+    ctx->last_status = now;
+    ctx->report_tx = ctx->tx_bytes;
+    ctx->report_rx = ctx->metrics_stream_data_bytes;
     ctx->demand_since = 0;
     slipstream_client_use_legacy_queries(ctx);
     for (size_t i = 0; i < ctx->server_address_count; ++i) {
@@ -1093,7 +1160,9 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
          * Never churn PATH_CHALLENGE / CID state on the live tunnel just
          * because a long list contains many black holes. */
         size_t capacity = MIN(limit, ctx->cnx->remote_parameters.initial_max_path_id + 1);
+        capacity = MIN(capacity, ctx->path_budget);
         size_t used = (size_t)ctx->cnx->nb_paths + busy;
+        if (used >= capacity) return;
         for (size_t i = 0; i < ctx->server_address_count; ++i) used += ctx->resolvers[i].qualified;
         if (ctx->energy_saving_multipath || !ctx->cnx->is_multipath_enabled || used >= capacity) return;
     }
@@ -1156,7 +1225,7 @@ static bool claim_connection(slipstream_client_ctx_t* ctx, picoquic_cnx_t* cnx, 
         resolver->backoff = resolver->retry_at = 0;
         resolver->path.id = cnx->path[0]->unique_path_id;
         resolver->path.last_rx = now;
-        ctx->verified_count = 1;
+        ctx->verified_count = ctx->available_count = 1;
         resolver->path.rtt = cnx->path[0]->rtt_sample;
         *slot = (resolver_attempt_t){0};
         report_status(ctx, now);
@@ -1180,7 +1249,8 @@ static void sample_path(slipstream_client_ctx_t* ctx, size_t index, picoquic_pat
     if (sample->rx_bytes != path->received) {
         sample->rx_bytes = path->received;
         sample->last_rx = now;
-        sample->rtt = path->smoothed_rtt;
+        sample->rtt = path->smoothed_rtt == PICOQUIC_INITIAL_RTT && path->rtt_min ?
+            path->rtt_min : path->smoothed_rtt;
         ctx->last_progress = now;
         if (!sample->verified) {
             resolver->retry_at = resolver->backoff = 0;
@@ -1208,8 +1278,9 @@ static void fill_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     picoquic_cnx_t* cnx = ctx->cnx;
     if (ctx->energy_saving_multipath || !cnx->is_multipath_enabled || now < ctx->next_probe) return;
     size_t limit = MIN(SLIPSTREAM_MAX_RESOLVER_PATHS, cnx->remote_parameters.initial_max_path_id + 1);
+    limit = MIN(limit, ctx->path_budget);
     if ((size_t)cnx->nb_paths >= limit || (size_t)cnx->nb_paths >= ctx->server_address_count) {
-        ctx->next_probe = now + ctx->resolver_health_interval_us;
+        ctx->next_probe = ctx->next_health;
         return;
     }
     ctx->next_probe = now + 1000000;
@@ -1238,13 +1309,27 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     picoquic_cnx_t* cnx = ctx->cnx;
     if (ctx->first_stream == NULL) ctx->demand_since = 0;
     else if (!ctx->demand_since) ctx->demand_since = now;
+    bool adaptive = ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE;
+    if (adaptive) {
+        bool idle = !ctx->last_activity || elapsed(now, ctx->last_activity) >= 12000000;
+        size_t budget = idle ? 1 : (now < ctx->bulk_until ? SLIPSTREAM_MAX_RESOLVER_PATHS : 3);
+        if (budget != ctx->path_budget) {
+            if (budget > ctx->path_budget) ctx->next_launch = ctx->next_probe = now;
+            ctx->path_budget = budget;
+            ctx->next_health = now;
+        }
+    }
     if (now < ctx->next_health) return;
-    ctx->next_health = now + ctx->resolver_health_interval_us;
+    ctx->next_health = now + (adaptive && ctx->path_budget == 1 && ctx->first_stream == NULL ?
+        5000000 : ctx->resolver_health_interval_us);
     size_t count = 0;
     size_t best = SIZE_MAX;
     size_t live = SIZE_MAX;
     uint64_t best_score = UINT64_MAX;
     uint64_t active_score = UINT64_MAX;
+    uint64_t fastest = UINT64_MAX;
+    size_t ranked[SLIPSTREAM_MAX_RESOLVER_PATHS];
+    uint64_t scores[SLIPSTREAM_MAX_RESOLVER_PATHS];
     for (int pi = 0; pi < cnx->nb_paths; ++pi) {
         picoquic_path_t* path = cnx->path[pi];
         size_t i = slipstream_client_find_resolver_by_path_id(ctx, cnx, path->unique_path_id);
@@ -1252,31 +1337,60 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         sample_path(ctx, i, path, now);
         resolver_path_t* sample = &ctx->resolvers[i].path;
         if (!sample->verified || elapsed(now, sample->last_rx) > SLIPSTREAM_RESOLVER_SAMPLE_STALE_US) continue;
-        count++;
+        if (count == SLIPSTREAM_MAX_RESOLVER_PATHS) continue;
         live = i;
         uint64_t score = sample->rtt + sample->loss_permille * SLIPSTREAM_RESOLVER_LOSS_SCORE_US_PER_PERMILLE;
+        if (!path->nb_retransmit && sample->bad_windows < SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS)
+            fastest = MIN(fastest, sample->rtt);
+        size_t rank = count++;
+        while (rank > 0 && scores[rank-1] > score) {
+            ranked[rank] = ranked[rank-1];
+            scores[rank] = scores[rank-1];
+            --rank;
+        }
+        ranked[rank] = i;
+        scores[rank] = score;
         if (i == ctx->active_resolver_index) active_score = score;
         if (sample->bad_windows < SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS && score < best_score) {
             best = i;
             best_score = score;
-        }
-        /* Healthy peers share the available tier. Suppress only sustained
-         * losses, not a small initial congestion window on a DNS link. */
-        bool standby = sample->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS;
-        if (path->path_is_standby != standby && (!standby || i != ctx->active_resolver_index)) {
-            picoquic_set_path_status(cnx, sample->id, standby ?
-                picoquic_path_status_standby : picoquic_path_status_available);
         }
     }
     if (best == SIZE_MAX && active_score == UINT64_MAX) best = live;
     size_t old = ctx->active_resolver_index;
     resolver_path_t* active = &ctx->resolvers[old].path;
     bool impaired = active_score == UINT64_MAX || active->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS;
+    if (adaptive && fastest != UINT64_MAX && active->rtt > MAX(2 * fastest, fastest + 50000)) impaired = true;
     if (best != SIZE_MAX && best != old && (impaired || (now >= ctx->next_selection &&
         best_score + SLIPSTREAM_RESOLVER_SWITCH_SCORE_MARGIN_US < active_score))) {
         ctx->active_resolver_index = best;
-        if (active->verified && impaired) picoquic_set_path_status(cnx, active->id, picoquic_path_status_standby);
         ctx->next_selection = now + ctx->resolver_reselection_interval_us;
+    }
+    /* Keep working peers warm, but do not stripe short requests across
+     * very different RTTs. Hysteresis avoids repeatedly demoting peers. */
+    /* Reserve a place for the selected primary even when scores tie. */
+    size_t available = 0;
+    size_t secondary_slots = ctx->path_budget - 1;
+    for (size_t rank = 0; rank < count; ++rank) {
+        size_t i = ranked[rank];
+        resolver_path_t* sample = &ctx->resolvers[i].path;
+        int pi = picoquic_get_path_id_from_unique(cnx, sample->id);
+        if (pi < 0) continue;
+        if (adaptive && fastest != UINT64_MAX) {
+            uint64_t threshold = sample->slow ? MAX(fastest * 3 / 2, fastest + 30000) :
+                MAX(fastest * 2, fastest + 50000);
+            sample->slow = sample->rtt > threshold;
+        }
+        bool primary = i == ctx->active_resolver_index;
+        bool standby = !primary && (secondary_slots == 0 || sample->slow ||
+            sample->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS);
+        if (!standby) {
+            if (!primary) --secondary_slots;
+            available++;
+        }
+        if (cnx->is_multipath_enabled && cnx->path[pi]->path_is_standby != standby)
+            picoquic_set_path_status(cnx, sample->id, standby ?
+                picoquic_path_status_standby : picoquic_path_status_available);
     }
     if (ctx->demand_since && elapsed(now, MAX(ctx->last_progress, ctx->demand_since)) >= RESOLVER_STALL_US) {
         fprintf(stderr, "SSTREAM stalled index=%zu\n", ctx->active_resolver_index + 1);
@@ -1286,6 +1400,8 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     }
     bool report = old != ctx->active_resolver_index || count != ctx->verified_count ||
         elapsed(now, ctx->last_status) >= 15000000;
+    if (available != ctx->available_count) report = true;
+    ctx->available_count = available;
     ctx->verified_count = count;
     if (report) report_status(ctx, now);
 }
@@ -1298,6 +1414,10 @@ static uint64_t resolver_tick(picoquic_quic_t* quic, slipstream_client_ctx_t* ct
             for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
                 if (ctx->attempts[i].cnx != NULL) clear_attempt(&ctx->attempts[i]);
             }
+            fprintf(stderr, "SSTREAM restart state=%d local=%llu remote=%llu frame=%llu reason=%s\n",
+                (int)ctx->cnx->cnx_state, (unsigned long long)ctx->cnx->local_error,
+                (unsigned long long)ctx->cnx->remote_error, (unsigned long long)ctx->cnx->offending_frame_type,
+                ctx->cnx->local_error_reason ? ctx->cnx->local_error_reason : "none");
             start_search(ctx, now);
             slipstream_client_set_query_mtu(quic, client_query_payload_budget);
         }
@@ -1355,6 +1475,26 @@ static void drain_accepted(slipstream_client_ctx_t* ctx, bool shutdown_pending) 
     pthread_mutex_unlock(&ctx->pending_lock);
 }
 
+/* A slow local TCP consumer must not stall unrelated QUIC streams. Retry
+ * only sockets with pending data; no timer is armed for an empty queue. */
+static void client_output(slipstream_client_ctx_t* ctx, slipstream_client_stream_ctx_t* stream,
+                          uint64_t now, const uint8_t* data, size_t length) {
+    uint64_t id = stream->stream_id;
+    if ((stream->out.deadline && now >= stream->out.deadline) ||
+        flush_tcp(&stream->out, ctx->cnx, id, stream->fd, data, length)) {
+        (void)picoquic_stop_sending(ctx->cnx, id, SLIPSTREAM_FILE_CANCEL_ERROR);
+        (void)picoquic_reset_stream(ctx->cnx, id, SLIPSTREAM_FILE_CANCEL_ERROR);
+        slipstream_client_free_stream_ctx(ctx, stream);
+    } else if (stream->out.pending) {
+        stream->retry_write = now + 20000;
+    } else if (stream->out.fin) {
+        (void)picoquic_add_to_stream(ctx->cnx, id, NULL, 0, 1);
+        slipstream_client_free_stream_ctx(ctx, stream);
+    } else {
+        stream->retry_write = 0;
+    }
+}
+
 int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum cb_mode,
                                    void* callback_ctx, void* callback_arg) {
     slipstream_client_ctx_t* client_ctx = callback_ctx;
@@ -1366,6 +1506,16 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
         drain_accepted(client_ctx, false);
         uint64_t now = picoquic_current_time();
         uint64_t deadline = resolver_tick(quic, client_ctx, now);
+        for (slipstream_client_stream_ctx_t* stream = client_ctx->first_stream; stream;) {
+            slipstream_client_stream_ctx_t* next = stream->next_stream;
+            if (stream->retry_write) {
+                if (stream->retry_write <= now) {
+                    client_output(client_ctx, stream, now, NULL, 0);
+                    deadline = MIN(deadline, now + 20000);
+                } else deadline = MIN(deadline, stream->retry_write);
+            }
+            stream = next;
+        }
         client_ctx->thread_ctx->param->delay_max = (int64_t)MAX(elapsed(deadline, now), 1000);
         slipstream_client_mark_active_pass(client_ctx);
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
@@ -1419,22 +1569,6 @@ static void* slipstream_client_accepter(void* arg) {
     return NULL;
 }
 
-static int slipstream_client_send_all(int fd, const uint8_t* bytes, size_t length) {
-    size_t offset = 0;
-    while (offset < length) {
-        ssize_t bytes_sent = send(fd, bytes + offset, length - offset, MSG_NOSIGNAL);
-        if (bytes_sent > 0) {
-            offset += (size_t)bytes_sent;
-            continue;
-        }
-        if (bytes_sent < 0 && errno == EINTR) {
-            continue;
-        }
-        return -1;
-    }
-    return 0;
-}
-
 int slipstream_client_callback(picoquic_cnx_t* cnx,
                                uint64_t stream_id, uint8_t* bytes, size_t length,
                                picoquic_call_back_event_t fin_or_event, void* callback_ctx, void* v_stream_ctx) {
@@ -1469,30 +1603,11 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
         if (length > 0) {
             slipstream_client_note_poll_activity(client_ctx);
             client_ctx->metrics_stream_data_bytes += length;
+            record_traffic(client_ctx, length, false);
             client_ctx->last_good = client_ctx->active_resolver_index;
-            if (slipstream_client_send_all(stream_ctx->fd, bytes, length) != 0) {
-                if (errno == EPIPE) {
-                    /* Connection closed */
-                    DBG_PRINTF("[%lu:%d] send: closed stream", stream_id, stream_ctx->fd);
-
-                    (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_FILE_CANCEL_ERROR);
-                    return 0;
-                }
-                if (errno == EAGAIN) {
-                    /* TODO: this is bad because we don't have a way to backpressure */
-                }
-
-                fprintf(stderr, "[%lu:%d] send: error: %s (%d)\n", stream_id, stream_ctx->fd, strerror(errno), errno);
-                (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                return 0;
-            }
         }
-        if (fin_or_event == picoquic_callback_stream_fin) {
-            DBG_PRINTF("[%lu:%d] fin", stream_id, stream_ctx->fd);
-            fprintf(stderr, "Client stream finished: id=%llu fd=%d\n",
-                    (unsigned long long)stream_id, stream_ctx->fd);
-            slipstream_client_free_stream_ctx(client_ctx, stream_ctx);
-        }
+        if (fin_or_event == picoquic_callback_stream_fin) stream_ctx->out.fin = true;
+        client_output(client_ctx, stream_ctx, picoquic_current_time(), bytes, length);
         break;
     case picoquic_callback_stop_sending: /* Should not happen, treated as reset */
         /* Mark stream as abandoned, close the file, etc. */
@@ -1520,87 +1635,35 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
                 slipstream_client_event_name(fin_or_event));
         client_ctx->reconnect_pending = true;
         break;
-    case picoquic_callback_prepare_to_send:
-        /* Active sending API */
-        if (stream_ctx == NULL) {
-            /* This should never happen */
+    case picoquic_callback_prepare_to_send: {
+        if (!stream_ctx || !length) {
+            (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, stream_ctx != NULL);
+            break;
         }
-        else if (stream_ctx->fd == -1) {
+        uint8_t data[PICOQUIC_MAX_PACKET_SIZE];
+        ssize_t n;
+        do {
+            n = recv(stream_ctx->fd, data, MIN(length, sizeof(data)), MSG_DONTWAIT);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0) {
+            uint8_t* buffer = picoquic_provide_stream_data_buffer(bytes, (size_t)n, 0, 1);
+            if (!buffer) return -1;
+            memcpy(buffer, data, (size_t)n);
+            record_traffic(client_ctx, (size_t)n, true);
+        } else if (n == 0) {
+            /* TCP write-half closed: still allow the response to arrive. */
+            (void)picoquic_provide_stream_data_buffer(bytes, 0, 1, 0);
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
+            slipstream_client_arm_poller(cnx, client_ctx, stream_ctx);
+        } else {
+            (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
+            (void)picoquic_stop_sending(cnx, stream_id, SLIPSTREAM_FILE_CANCEL_ERROR);
             (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_FILE_CANCEL_ERROR);
-        }
-        else {
-            int length_available;
-            ret = ioctl(stream_ctx->fd, FIONREAD, &length_available);
-            // printf("[%lu:%d] recv->quic_send (available %d)\n", stream_id, stream_ctx->fd, length_available);
-            if (ret < 0) {
-                fprintf(stderr, "[%lu:%d] ioctl error: %s (%d)\n", stream_id, stream_ctx->fd, strerror(errno), errno);
-                /* TODO: why would it return an error? */
-                (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                break;
-            }
-            ret = 0;
-
-            size_t length_to_read = MIN((size_t)length, (size_t)length_available);
-            if (length_to_read == 0) {
-                char a;
-                errno = 0;
-                ssize_t bytes_read = recv(stream_ctx->fd, &a, 1, MSG_PEEK | MSG_DONTWAIT);
-                // printf("[%lu:%d] recv->quic_send empty read %d bytes\n", stream_id, stream_ctx->fd, bytes_read);
-                if (bytes_read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    // printf("[%lu:%d] recv->quic_send empty errno set: %s\n", stream_id, stream_ctx->fd, strerror(errno));
-                    /* No bytes available, wait for next event */
-                    (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
-                    DBG_PRINTF("[%lu:%d] recv->quic_send: empty, disactivate", stream_id, stream_ctx->fd);
-                    slipstream_client_arm_poller(cnx, client_ctx, stream_ctx);
-                    return 0;
-                }
-                if (bytes_read == 0) {
-                    DBG_PRINTF("[%lu:%d] recv: closed stream", stream_id, stream_ctx->fd);
-                    (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_FILE_CANCEL_ERROR);
-                    return 0;
-                }
-                if (bytes_read > 0) {
-                    (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
-                    picoquic_mark_active_stream(cnx, stream_id, 1, stream_ctx);
-                    return 0;
-                }
-                if (bytes_read < 0) {
-                    fprintf(stderr, "[%lu:%d] recv: error: %s (%d)\n", stream_id, stream_ctx->fd, strerror(errno), errno);
-                    (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                }
-                return 0;
-            }
-
-            // printf("[%lu:%d] recv->quic_send recv %d bytes into quic\n", stream_id, stream_ctx->fd, length_to_read);
-            uint8_t stack_buffer[PICOQUIC_MAX_PACKET_SIZE];
-            if (length_to_read > sizeof(stack_buffer)) {
-                length_to_read = sizeof(stack_buffer);
-            }
-            ssize_t bytes_read = recv(stream_ctx->fd, stack_buffer, length_to_read, MSG_DONTWAIT);
-            // printf("[%lu:%d] recv->quic_send recv done %d bytes into quic\n", stream_id, stream_ctx->fd, bytes_read);
-            if (bytes_read == 0) {
-                DBG_PRINTF("Closed connection on sock %d on recv", stream_ctx->fd);
-                (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_FILE_CANCEL_ERROR);
-                return 0;
-            }
-            if (bytes_read < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
-                    slipstream_client_arm_poller(cnx, client_ctx, stream_ctx);
-                    return 0;
-                }
-                fprintf(stderr, "[%lu:%d] recv: %s (%d)\n", stream_id, stream_ctx->fd, strerror(errno), errno);
-                (void)picoquic_reset_stream(cnx, stream_id, SLIPSTREAM_INTERNAL_ERROR);
-                return 0;
-            }
-            uint8_t* buffer = picoquic_provide_stream_data_buffer(bytes, (size_t)bytes_read, 0, 1);
-            if (buffer == NULL) {
-                /* Should never happen according to callback spec. */
-                break;
-            }
-            memcpy(buffer, stack_buffer, (size_t)bytes_read);
+            slipstream_client_free_stream_ctx(client_ctx, stream_ctx);
         }
         break;
+    }
     case picoquic_callback_ready:
         slipstream_client_send_energy_policy(cnx, client_ctx);
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
@@ -1749,6 +1812,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
         return -1;
     }
     slipstream_client_advertise_response_mtu(quic);
+    quic->default_tp.initial_max_stream_data_bidi_local = STREAM_WINDOW;
 
     picoquic_set_cookie_mode(quic, 0);
     picoquic_set_default_priority(quic, 2);
@@ -1800,7 +1864,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
         exit(EXIT_FAILURE);
     }
 
-    if (listen(client_ctx.listen_sock, 5) < 0) {
+    if (listen(client_ctx.listen_sock, 64) < 0) {
         perror("listen() failed");
         close(client_ctx.listen_sock);
         exit(EXIT_FAILURE);

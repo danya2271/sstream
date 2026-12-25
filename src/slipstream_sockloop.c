@@ -123,10 +123,7 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
         while (nb_slots_written < PICOQUIC_PACKET_LOOP_RECV_MAX) {
             int64_t delta_t = 0;
 
-            if (!param->is_client && nb_slots_written == 0) {
-                // Server mode: wait for a packet to arrive
-                delta_t = 10000000;
-            }
+            /* The server callback already waited for both upstream and DNS. */
 
             if (param->is_client && nb_slots_written == 0) {
                 const uint64_t current_time = picoquic_current_time();
@@ -200,6 +197,9 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                 DBG_PRINTF("last_cnx null in recv", NULL);
                 continue;
             }
+            /* Both ends advance MAX_STREAM_DATA only after TCP accepts
+             * bytes, not just because QUIC decoded another frame. */
+            last_cnx->max_stream_data_needed = 0;
             slot->cnx = last_cnx;
             if (last_path_id >= 0 && last_path_id < last_cnx->nb_paths) {
                 slot->unique_path_id = last_cnx->path[last_path_id]->unique_path_id;
@@ -208,11 +208,14 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
 
             if (!param->is_client) {
                 last_cnx->no_ack_delay = 1;
+                if (last_cnx->local_error && last_cnx->cnx_state == picoquic_state_disconnecting)
+                    fprintf(stderr, "Server QUIC error=%llu frame=%llu reason=%s\n",
+                        (unsigned long long)last_cnx->local_error, (unsigned long long)last_cnx->offending_frame_type,
+                        last_cnx->local_error_reason ? last_cnx->local_error_reason : "none");
             }
         }
 
         const uint64_t loop_time = picoquic_current_time();
-        size_t nb_packets_sent = 0;
         size_t nb_slots_read = 0;
         const size_t max_slots = param->is_client ? PICOQUIC_PACKET_LOOP_SEND_MAX : nb_slots_written;
         while (nb_slots_read < max_slots) {
@@ -259,7 +262,7 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                 else if (param->is_client) {
                     ret = picoquic_prepare_next_packet_ex(quic, loop_time,
                         send_buffer, send_buffer_size, &send_length,
-                        &peer_addr, &local_addr, &if_index, &log_cid, &slot->cnx,
+                        &peer_addr, &local_addr, &if_index, &log_cid, NULL,
                         send_msg_ptr);
                 }
                 if (ret < 0) {
@@ -312,14 +315,12 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                 return bytes_sent;
             }
 
-            nb_packets_sent++;
         }
 
         if (!param->is_client || nb_packet_received == 0) {
             continue;
         }
 
-        size_t nb_polls_sent = 0;
         nb_slots_read = 0;
         while (nb_slots_read < nb_slots_written) {
             uint8_t send_buffer[send_buffer_size];
@@ -345,10 +346,10 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
             if (param->is_client && send_length == 0) {
                 break;
             }
-            if (slot->cnx->is_poll_requested == 1) {
-                // TODO: should we try again or skip this slot
-                continue;
-            }
+            /* A data/ACK frame can take priority over the requested poll.
+             * It has already been accounted as sent by QUIC. Send it too;
+             * discarding it here causes phantom loss under upload load. */
+            slot->cnx->is_poll_requested = 0;
 
             int sock_err = 0;
             int bytes_sent;
@@ -388,12 +389,8 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                 return bytes_sent;
             }
 
-            nb_polls_sent++;
         }
 
-        // if (param->is_client) {
-        //     DBG_PRINTF("[polls_sent:%d][sent:%d][received:%d]", nb_polls_sent, nb_packets_sent, nb_packet_received);
-        // }
     }
 
     return thread_ctx->return_code;
@@ -429,6 +426,9 @@ void* slipstream_packet_loop_bound(picoquic_network_thread_ctx_t* thread_ctx, co
         return NULL;
     }
 
+    /* Absorb short bursts from several paths without changing QUIC MTU. */
+    const int receive_buffer = param->is_client ? 512 * 1024 : 2 * 1024 * 1024;
+    (void)setsockopt(s_ctx.fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
     thread_ctx->thread_is_ready = 1;
     thread_ctx->return_code = slipstream_packet_loop_(thread_ctx, &s_ctx);
     thread_ctx->thread_is_ready = 0;

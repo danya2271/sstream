@@ -92,6 +92,29 @@ The client supports four power profiles:
   can remain on standby. These are limits, not guaranteed path counts.
   The default keepalive is five seconds. A short 12 ms polling interval
   after activity backs off on empty replies.
+  During sustained transfers Adaptive measures delivered bytes separately
+  for upload and download, shares eligible paths by goodput while retaining
+  at least a quarter share for recovery, and may reduce the number of active
+  paths for a minute when adding paths lowers throughput. Path selection
+  never overrides QUIC pacing, congestion control or retransmission priority.
+  Small streams get higher priority than a stream that has already sent 32 KiB
+  in the last half second. These priorities are applied between packet batches.
+  On Android, screen off or battery saver raises idle backoff and extends the
+  keepalive; charging lowers the idle backoff. Screen-on and network changes
+  reset the idle state. A physical network handoff rechecks standby paths on
+  the existing session and lets the health watchdog reconnect only if data
+  stops flowing. Android sets the local SStream listener to loopback only
+  and keeps the local tun2socks-to-Xray SOCKS login separate from the remote
+  SStream credentials.
+  SStream Android Xray uses XUDP inside authenticated TCP for UDP; TCP streams
+  remain separate QUIC streams. Xray parallel DNS avoids waiting for a failed
+  split-DNS server; split-only entries do not become fallbacks for unrelated
+  names. The TUN DNS address is separate from the DNS list used to reach
+  resolvers, so a LAN operator resolver is never sent back through the tunnel.
+  The automatic controller setting compares measured rates in the same
+  direction, can try the alternate controller on a later launch, and records
+  a failed automatic attempt for that network and server. Manual selection
+  is unchanged. Actual phone battery use still requires a device-side test.
 * `low-latency` keeps short idle polling and the fastest resolver health checks.
 * `balanced` uses moderate idle backoff and resolver maintenance intervals.
 * `battery-saving` backs off empty polls, disables standby multipath probing by

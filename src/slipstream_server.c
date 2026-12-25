@@ -133,7 +133,8 @@ typedef struct st_slipstream_server_stream_ctx_t {
     int fd;
     struct st_slipstream_server_ctx_t* owner;
     slipstream_output_t out;
-    uint64_t stream_id, bytes_from_upstream;
+    uint64_t stream_id, bytes_from_upstream, last_send, burst_bytes;
+    uint8_t priority;
     short events;
     bool connecting, reading, write_closed;
 } slipstream_server_stream_ctx_t;
@@ -624,11 +625,24 @@ static void update_response_limits(slipstream_server_ctx_t* server) {
     }
 }
 
+static void apply_stream_priorities(slipstream_server_ctx_t* root, uint64_t now) {
+    for (slipstream_server_ctx_t* c = root->next_ctx; c; c = c->next_ctx) {
+        if (!c->adaptive) continue;
+        for (slipstream_server_stream_ctx_t* s = c->first_stream; s; s = s->next_stream) {
+            if (s->last_send && now > s->last_send + 500000) s->burst_bytes = 0;
+            uint8_t wanted = s->burst_bytes >= 32768 ? 4 : 2;
+            if (wanted != s->priority && picoquic_set_stream_priority(c->cnx, s->stream_id, wanted) == 0)
+                s->priority = wanted;
+        }
+    }
+}
+
 int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum cb_mode,
                                    void* callback_ctx, void* callback_arg) {
     slipstream_server_ctx_t* default_ctx = callback_ctx;
     if (cb_mode == picoquic_packet_loop_before_select) {
         if (should_shutdown) return -1;
+        apply_stream_priorities(default_ctx, picoquic_current_time());
         /* DNS is request-driven: a cancelled handshake or vanished client
          * never calls prepare_packet again. Reap only between packet batches. */
         uint64_t now = picoquic_current_time();
@@ -758,6 +772,12 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
             if (!buffer) return -1;
             memcpy(buffer, data, (size_t)n);
             stream_ctx->bytes_from_upstream += (size_t)n;
+            if (server_ctx->adaptive) {
+                uint64_t now = picoquic_current_time();
+                if (now > stream_ctx->last_send + 500000) stream_ctx->burst_bytes = 0;
+                stream_ctx->last_send = now;
+                if (stream_ctx->burst_bytes < 32768) stream_ctx->burst_bytes += (size_t)n;
+            }
         } else if (n == 0) {
             (void)picoquic_provide_stream_data_buffer(bytes, 0, 1, 0);
             slipstream_server_free_stream_context(server_ctx, stream_ctx, "upstream eof");

@@ -43,10 +43,16 @@ async def test(server, client, work):
     endpoints = [f'127.2.0.{i}' for i in range(1, 7)]
     args = [arg for ip in endpoints for arg in ('--resolver', ip + ':18553')]
     processes = []
-    async def launch(name, binary, options):
+    async def launch(name, binary, options, pipe=False):
         with (work / name).open('wb') as log:
-            processes.append(await asyncio.create_subprocess_exec(binary, '--domain', domain, *options,
-                cwd=work, stdout=log, stderr=subprocess.STDOUT))
+            env = dict(os.environ)
+            if pipe:
+                env['SSTREAM_CONTROL_STDIN'] = '1'
+            process = await asyncio.create_subprocess_exec(binary, '--domain', domain, *options,
+                cwd=work, stdout=log, stderr=subprocess.STDOUT,
+                env=env, stdin=asyncio.subprocess.PIPE if pipe else None)
+            processes.append(process)
+            return process
 
     async def ping(i):
         r, w = await asyncio.open_connection('127.0.0.1', 17000)
@@ -71,9 +77,21 @@ async def test(server, client, work):
         await launch('server', server, ['--dns-listen-port', '18553', '--target-address', '127.0.0.1:18888',
                                        '--cert', 'cert', '--key', 'key', '--mtu', '850'])
         await asyncio.sleep(.2)
-        await launch('client', client, [*args, '--tcp-listen-port', '17000', '--power-profile', 'adaptive'])
+        client_process = await launch('client', client, [*args, '--tcp-listen-port', '17000', '--power-profile', 'adaptive'], pipe=True)
         await wait_status('1')
         await ping(1)
+        # Local Android power and physical-network hints use this pipe.
+        # They must not drop the QUIC session or leave the tunnel unusable.
+        client_process.stdin.write(b'LN')
+        await client_process.stdin.drain()
+        async def hint_seen():
+            while True:
+                text = (work / 'client').read_text()
+                if 'SSTREAM power mode=L' in text and 'SSTREAM network recheck' in text:
+                    return
+                await asyncio.sleep(.05)
+        await asyncio.wait_for(hint_seen(), 6)
+        await ping(2)
         await wait_status('[23]')
         r, w = await asyncio.open_connection('127.0.0.1', 17000)
         w.write(b'U' + payload)

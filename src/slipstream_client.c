@@ -38,6 +38,8 @@
 #endif
 
 #include "slipstream_output.h"
+#include "slipstream_schedule.h"
+#include <netinet/tcp.h>
 
 volatile sig_atomic_t should_shutdown = 0;
 
@@ -123,6 +125,8 @@ typedef struct {
     uint8_t bad_windows;
     bool verified;
     bool slow;
+    slipstream_share_t share;
+    uint64_t measured, last_delivered, last_received, up_rate, down_rate;
 } resolver_path_t;
 
 typedef struct {
@@ -151,7 +155,9 @@ typedef struct st_slipstream_client_stream_ctx_t {
     volatile int poller_active;
     int ref_count;
     slipstream_output_t out;
-    uint64_t retry_write;
+    uint64_t retry_write, sent, last_send;
+    uint8_t priority;
+    bool bulk;
 } slipstream_client_stream_ctx_t;
 
 typedef struct st_slipstream_client_ctx_t {
@@ -183,7 +189,10 @@ typedef struct st_slipstream_client_ctx_t {
     uint64_t burst_until;
     uint64_t traffic_window;
     uint64_t traffic_bytes;
-    uint64_t bulk_until;
+    uint64_t bulk_until, last_measure, measure_tx, measure_rx;
+    slipstream_tier_t tier;
+    unsigned direction, power_hint, pending_hint, network_changed;
+    bool control;
     uint64_t tx_bytes;
     uint64_t report_tx;
     uint64_t report_rx;
@@ -466,8 +475,7 @@ static void slipstream_client_send_energy_policy(picoquic_cnx_t* cnx,
     }
 }
 
-/* A new request gets a short response window. Upload packets alone must
- * not keep generating polls; empty replies immediately restore backoff. */
+/* Only actual payload contributes to the bulk tier. */
 static void record_traffic(slipstream_client_ctx_t* ctx, size_t length, bool upload) {
     if (upload) ctx->tx_bytes += length;
     if (ctx->power_profile != SLIPSTREAM_POWER_ADAPTIVE) return;
@@ -486,6 +494,8 @@ static void slipstream_client_note_poll_activity(slipstream_client_ctx_t* client
         client_ctx->active_poll_interval_us = client_ctx->active_poll_interval_min_us;
         if (client_ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
             client_ctx->last_activity = picoquic_current_time();
+            /* Reset backoff for a new request, but let each empty response
+             * double the interval again so a burst cannot generate many polls. */
             client_ctx->burst_until = client_ctx->last_activity + 200000;
         }
         if (client_ctx->cnx != NULL) {
@@ -501,6 +511,7 @@ static void slipstream_client_note_empty_poll(slipstream_client_ctx_t* client_ct
         return;
     }
 
+    uint64_t now = picoquic_current_time();
     uint32_t interval = client_ctx->active_poll_interval_us;
     if (interval < client_ctx->active_poll_interval_min_us) {
         interval = client_ctx->active_poll_interval_min_us;
@@ -513,7 +524,7 @@ static void slipstream_client_note_empty_poll(slipstream_client_ctx_t* client_ct
     }
     client_ctx->active_poll_interval_us = interval;
     client_ctx->metrics_empty_responses++;
-    picoquic_set_app_wake_time(client_ctx->cnx, picoquic_current_time() + interval);
+    picoquic_set_app_wake_time(client_ctx->cnx, now + interval);
 }
 
 ssize_t client_encode_segment(dns_packet_t* packet, size_t* packet_len, const unsigned char* src_buf, size_t src_buf_len) {
@@ -1105,6 +1116,8 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->verified_count = ctx->available_count = 0;
     ctx->last_activity = ctx->burst_until = ctx->bulk_until = 0;
     ctx->traffic_window = ctx->traffic_bytes = 0;
+    ctx->last_measure = ctx->direction = 0;
+    ctx->tier = (slipstream_tier_t){0};
     ctx->path_budget = SLIPSTREAM_MAX_RESOLVER_PATHS;
     ctx->last_status = now;
     ctx->report_tx = ctx->tx_bytes;
@@ -1145,6 +1158,9 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
             /* Give slow but responding DNS paths the full handshake timeout. */
             uint64_t timeout = slot->cnx->cnx_state >= picoquic_state_client_handshake_start ||
                 ctx->server_address_count == 1 ? RESOLVER_HANDSHAKE_TIMEOUT_US : RESOLVER_SILENT_TIMEOUT_US;
+            if (timeout == RESOLVER_SILENT_TIMEOUT_US && !ctx->ready &&
+                ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE && ctx->server_address_count > limit &&
+                slot->cnx->path[0]->received == 0) timeout = 1500000;
             if (slot->cnx->cnx_state >= picoquic_state_disconnecting || elapsed(now, slot->started) >= timeout) {
                 fprintf(stderr, "SSTREAM failed index=%zu\n", slot->index + 1);
                 if (!ctx->ready) slipstream_client_note_resolver_connect_timeout(ctx, slot->index, now);
@@ -1198,7 +1214,12 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
     resolver_t* resolver = &ctx->resolvers[index];
     resolver->attempted = true;
     ctx->cursor = (index + 1) % ctx->server_address_count;
-    ctx->next_launch = now + RESOLVER_STAGGER_US;
+    uint64_t stagger = RESOLVER_STAGGER_US;
+    if (ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
+        if (!ctx->ready) stagger = busy < 2 ? 80000 : 45000;
+        else if (now < ctx->bulk_until) stagger = 70000;
+    }
+    ctx->next_launch = now + stagger;
     fprintf(stderr, "Client resolver connect attempt: index=%zu/%zu\n", index + 1, ctx->server_address_count);
     empty->index = index;
     empty->started = now;
@@ -1298,11 +1319,82 @@ static void fill_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         }
         resolver->path = (resolver_path_t){ .id = cnx->path[pi]->unique_path_id };
         resolver->qualified = false;
-        ctx->next_probe = now + RESOLVER_STAGGER_US;
+        ctx->next_probe = now + (now < ctx->bulk_until ? 70000 : RESOLVER_STAGGER_US);
         slipstream_client_apply_resolver_mtu(ctx, i, resolver->path.id, "applied");
         picoquic_reinsert_by_wake_time(cnx->quic, cnx, now);
         break;
     }
+}
+
+/* Sample only steady intervals. ACKed bytes reflect upload delivery, while
+ * received QUIC bytes estimate the return capacity of a resolver. */
+static void measure_delivery(slipstream_client_ctx_t* ctx, uint64_t now) {
+    uint64_t dt = elapsed(now, ctx->last_measure);
+    if (dt < 900000) return;
+    uint64_t tx = ctx->tx_bytes - ctx->measure_tx;
+    uint64_t rx = ctx->metrics_stream_data_bytes - ctx->measure_rx;
+    ctx->measure_tx = ctx->tx_bytes;
+    ctx->measure_rx = ctx->metrics_stream_data_bytes;
+    ctx->last_measure = now;
+    ctx->direction = dt > 2500000 || MAX(tx, rx) < 32768 ? 0 : tx > rx ? 1 : 2;
+    slipstream_tier(&ctx->tier, now, (unsigned)ctx->available_count, ctx->direction,
+                    MAX(tx, rx) * 1000000 / dt);
+    for (int pi = 0; pi < ctx->cnx->nb_paths; ++pi) {
+        picoquic_path_t* path = ctx->cnx->path[pi];
+        size_t i = slipstream_client_find_resolver_by_path_id(ctx, ctx->cnx, path->unique_path_id);
+        if (i == SIZE_MAX) continue;
+        resolver_path_t* sample = &ctx->resolvers[i].path;
+        if (sample->measured && sample->id == path->unique_path_id && !path->path_is_standby &&
+            path->delivered >= sample->last_delivered && path->received >= sample->last_received) {
+            uint64_t up = (path->delivered - sample->last_delivered) * 1000000 / dt;
+            uint64_t down = (path->received - sample->last_received) * 1000000 / dt;
+            if (ctx->direction == 1) sample->up_rate = (sample->up_rate * 2 + up) / 3;
+            if (ctx->direction == 2) sample->down_rate = (sample->down_rate * 2 + down) / 3;
+        }
+        sample->last_delivered = path->delivered;
+        sample->last_received = path->received;
+        sample->measured = now;
+    }
+}
+
+static uint64_t path_rate(const resolver_path_t* path, unsigned direction) {
+    return direction == 1 ? path->up_rate : direction == 2 ? path->down_rate : 0;
+}
+
+static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
+    if (!ctx->control) return;
+    unsigned hint = __atomic_load_n(&ctx->pending_hint, __ATOMIC_RELAXED);
+    if (hint != ctx->power_hint) {
+        ctx->power_hint = hint;
+        ctx->active_poll_interval_max_us = hint == 'L' ? 3500000 : hint == 'C' ? 1000000 : 2000000;
+        ctx->active_poll_interval_us = MIN(ctx->active_poll_interval_us, ctx->active_poll_interval_max_us);
+        if (ctx->keep_alive_interval == 5000) picoquic_enable_keep_alive(ctx->cnx, hint == 'L' ? 8000000 : 5000000);
+        ctx->next_health = now;
+        fprintf(stderr, "SSTREAM power mode=%c\n", (int)hint);
+    }
+    if (!__atomic_exchange_n(&ctx->network_changed, 0, __ATOMIC_RELAXED)) return;
+    /* Keep a working primary. Revalidate backups on the new route, and let
+     * the existing health watchdog reconnect only if progress really stops. */
+    ctx->next_probe = ctx->next_health = ctx->next_launch = ctx->next_selection = now;
+    ctx->last_progress = now;
+    ctx->last_measure = ctx->direction = 0;
+    ctx->tier = (slipstream_tier_t){0};
+    for (size_t i = 0; i < ctx->server_address_count; ++i) {
+        resolver_t* resolver = &ctx->resolvers[i];
+        resolver->backoff = resolver->retry_at = 0;
+        resolver->path.bad_windows = resolver->path.slow = 0;
+        resolver->path.up_rate = resolver->path.down_rate = resolver->path.loss_permille = 0;
+        resolver->path.measured = 0;
+    }
+    for (int i = 0; i < ctx->cnx->nb_paths; ++i) {
+        picoquic_path_t* p = ctx->cnx->path[i];
+        if (p->path_is_standby && !p->path_is_demoted && !p->challenge_failed &&
+            p->unique_path_id != ctx->resolvers[ctx->active_resolver_index].path.id)
+            picoquic_set_path_challenge(ctx->cnx, i, now);
+    }
+    ctx->cnx->is_poll_requested = 1;
+    picoquic_reinsert_by_wake_time(ctx->cnx->quic, ctx->cnx, now);
+    fprintf(stderr, "SSTREAM network recheck\n");
 }
 
 static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
@@ -1311,7 +1403,9 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     else if (!ctx->demand_since) ctx->demand_since = now;
     bool adaptive = ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE;
     if (adaptive) {
-        bool idle = !ctx->last_activity || elapsed(now, ctx->last_activity) >= 12000000;
+        adaptive_hints(ctx, now);
+        bool idle = !ctx->last_activity || elapsed(now, ctx->last_activity) >=
+            (ctx->power_hint == 'L' ? 9000000u : 12000000u);
         size_t budget = idle ? 1 : (now < ctx->bulk_until ? SLIPSTREAM_MAX_RESOLVER_PATHS : 3);
         if (budget != ctx->path_budget) {
             if (budget > ctx->path_budget) ctx->next_launch = ctx->next_probe = now;
@@ -1320,6 +1414,7 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         }
     }
     if (now < ctx->next_health) return;
+    if (adaptive) measure_delivery(ctx, now);
     ctx->next_health = now + (adaptive && ctx->path_budget == 1 && ctx->first_stream == NULL ?
         5000000 : ctx->resolver_health_interval_us);
     size_t count = 0;
@@ -1327,7 +1422,7 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     size_t live = SIZE_MAX;
     uint64_t best_score = UINT64_MAX;
     uint64_t active_score = UINT64_MAX;
-    uint64_t fastest = UINT64_MAX;
+    uint64_t fastest = UINT64_MAX, peak = 0;
     size_t ranked[SLIPSTREAM_MAX_RESOLVER_PATHS];
     uint64_t scores[SLIPSTREAM_MAX_RESOLVER_PATHS];
     for (int pi = 0; pi < cnx->nb_paths; ++pi) {
@@ -1339,6 +1434,11 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         if (!sample->verified || elapsed(now, sample->last_rx) > SLIPSTREAM_RESOLVER_SAMPLE_STALE_US) continue;
         if (count == SLIPSTREAM_MAX_RESOLVER_PATHS) continue;
         live = i;
+        if (adaptive) {
+            path->app_path_ctx = &sample->share;
+            sample->share.weight = 0;
+            if (!path->path_is_standby) peak = MAX(peak, path_rate(sample, ctx->direction));
+        }
         uint64_t score = sample->rtt + sample->loss_permille * SLIPSTREAM_RESOLVER_LOSS_SCORE_US_PER_PERMILLE;
         if (!path->nb_retransmit && sample->bad_windows < SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS)
             fastest = MIN(fastest, sample->rtt);
@@ -1370,7 +1470,8 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
      * very different RTTs. Hysteresis avoids repeatedly demoting peers. */
     /* Reserve a place for the selected primary even when scores tie. */
     size_t available = 0;
-    size_t secondary_slots = ctx->path_budget - 1;
+    size_t cap = adaptive && ctx->direction && ctx->tier.cap ? MIN(ctx->tier.cap, ctx->path_budget) : ctx->path_budget;
+    size_t secondary_slots = cap - 1;
     for (size_t rank = 0; rank < count; ++rank) {
         size_t i = ranked[rank];
         resolver_path_t* sample = &ctx->resolvers[i].path;
@@ -1384,6 +1485,10 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         bool primary = i == ctx->active_resolver_index;
         bool standby = !primary && (secondary_slots == 0 || sample->slow ||
             sample->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS);
+        if (adaptive && peak && ctx->direction) {
+            uint64_t rate = path_rate(sample, ctx->direction);
+            sample->share.weight = slipstream_weight(rate, peak);
+        }
         if (!standby) {
             if (!primary) --secondary_slots;
             available++;
@@ -1399,7 +1504,7 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         return;
     }
     bool report = old != ctx->active_resolver_index || count != ctx->verified_count ||
-        elapsed(now, ctx->last_status) >= 15000000;
+        elapsed(now, ctx->last_status) >= (adaptive && ctx->direction ? 3000000u : 15000000u);
     if (available != ctx->available_count) report = true;
     ctx->available_count = available;
     ctx->verified_count = count;
@@ -1495,6 +1600,8 @@ static void client_output(slipstream_client_ctx_t* ctx, slipstream_client_stream
     }
 }
 
+static void slipstream_client_apply_stream_priorities(slipstream_client_ctx_t* ctx, uint64_t now);
+
 int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum cb_mode,
                                    void* callback_ctx, void* callback_arg) {
     slipstream_client_ctx_t* client_ctx = callback_ctx;
@@ -1518,6 +1625,7 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
         }
         client_ctx->thread_ctx->param->delay_max = (int64_t)MAX(elapsed(deadline, now), 1000);
         slipstream_client_mark_active_pass(client_ctx);
+        slipstream_client_apply_stream_priorities(client_ctx, now);
         slipstream_client_schedule_active_poll(client_ctx, picoquic_current_time());
 
         break;
@@ -1538,6 +1646,24 @@ int slipstream_client_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
     return 0;
 }
 
+/* Never reorder the QUIC output tree from inside a send callback. Apply
+ * the desired priority between packet batches, after the current frame. */
+static void slipstream_client_apply_stream_priorities(slipstream_client_ctx_t* ctx, uint64_t now) {
+    if (ctx->power_profile != SLIPSTREAM_POWER_ADAPTIVE || ctx->cnx == NULL) return;
+    for (slipstream_client_stream_ctx_t* stream = ctx->first_stream; stream; stream = stream->next_stream) {
+        if (stream->stream_id == UINT64_MAX) continue;
+        if (stream->bulk && elapsed(now, stream->last_send) > 500000) {
+            stream->bulk = false;
+            stream->sent = 0;
+        }
+        uint8_t wanted = stream->bulk ? 4 : 2;
+        if (wanted != stream->priority) {
+            if (picoquic_set_stream_priority(ctx->cnx, stream->stream_id, wanted) == 0)
+                stream->priority = wanted;
+        }
+    }
+}
+
 static void slipstream_client_arm_poller(picoquic_cnx_t* cnx,
                                          slipstream_client_ctx_t* client_ctx,
                                          slipstream_client_stream_ctx_t* stream_ctx) {
@@ -1553,12 +1679,34 @@ static void slipstream_client_arm_poller(picoquic_cnx_t* cnx,
 
 static void* slipstream_client_accepter(void* arg) {
     slipstream_client_ctx_t* ctx = arg;
+    bool controls = ctx->control;
     while (!should_shutdown) {
+        if (controls) {
+            struct pollfd fds[2] = {{.fd = ctx->listen_sock, .events = POLLIN}, {.fd = STDIN_FILENO, .events = POLLIN}};
+            int ready = poll(fds, 2, -1);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0 || should_shutdown) break;
+            if (fds[1].revents) {
+                char commands[32];
+                ssize_t count = read(STDIN_FILENO, commands, sizeof(commands));
+                if (count <= 0) controls = false;
+                for (ssize_t i = 0; i < count; ++i) {
+                    char cmd = commands[i];
+                    if (cmd == 'N') __atomic_store_n(&ctx->network_changed, 1, __ATOMIC_RELAXED);
+                    if (cmd == 'L' || cmd == 'C' || cmd == 'A')
+                        __atomic_store_n(&ctx->pending_hint, (unsigned)cmd, __ATOMIC_RELAXED);
+                }
+                (void)picoquic_wake_up_network_thread(ctx->thread_ctx);
+            }
+            if (!fds[0].revents) continue;
+        }
         int fd = accept(ctx->listen_sock, NULL, NULL);
         if (fd < 0) {
             if (errno == EINTR) continue;
             break;
         }
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         pthread_mutex_lock(&ctx->pending_lock);
         if (ctx->pending_count < sizeof(ctx->pending) / sizeof(ctx->pending[0]))
             ctx->pending[ctx->pending_count++] = fd;
@@ -1650,6 +1798,11 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
             if (!buffer) return -1;
             memcpy(buffer, data, (size_t)n);
             record_traffic(client_ctx, (size_t)n, true);
+            if (client_ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
+                stream_ctx->last_send = client_ctx->last_activity;
+                stream_ctx->sent += (size_t)n;
+                if (!stream_ctx->bulk && stream_ctx->sent >= 32768) stream_ctx->bulk = true;
+            }
         } else if (n == 0) {
             /* TCP write-half closed: still allow the response to arrive. */
             (void)picoquic_provide_stream_data_buffer(bytes, 0, 1, 0);
@@ -1829,6 +1982,8 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     client_ctx.server_addresses = server_addresses;
     client_ctx.server_address_count = server_address_count;
     client_ctx.keep_alive_interval = keep_alive_interval;
+    client_ctx.control = power_profile == SLIPSTREAM_POWER_ADAPTIVE && getenv("SSTREAM_CONTROL_STDIN") != NULL;
+    client_ctx.pending_hint = client_ctx.power_hint = 'A';
     client_ctx.metrics_enabled = metrics_enabled;
     client_ctx.metrics_started_at = current_time;
     slipstream_client_apply_power_profile(&client_ctx, power_profile);
@@ -1855,7 +2010,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
 
     struct sockaddr_in listen_addr = {0};
     listen_addr.sin_family = AF_INET;
-    listen_addr.sin_addr.s_addr = INADDR_ANY;
+    listen_addr.sin_addr.s_addr = getenv("SSTREAM_LOOPBACK_ONLY") ? htonl(INADDR_LOOPBACK) : INADDR_ANY;
     listen_addr.sin_port = htons(listen_port);
 
     if (bind(client_ctx.listen_sock, (struct sockaddr*)&listen_addr, sizeof(listen_addr)) < 0) {
@@ -1870,7 +2025,7 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
         exit(EXIT_FAILURE);
     }
 
-    fprintf(stderr, "Client listening on tcp 0.0.0.0:%d\n", listen_port);
+    fprintf(stderr, "Client listening on tcp %s:%d\n", inet_ntoa(listen_addr.sin_addr), listen_port);
 
     picoquic_packet_loop_param_t param = {0};
     param.local_af = client_ctx.server_addresses[0].server_address.ss_family;

@@ -122,6 +122,7 @@ typedef struct {
     uint64_t spurious;
     uint64_t sent_bytes;
     uint64_t delivered_bytes;
+    uint64_t received_bytes;
     uint64_t transit;
     uint64_t loss_since;
     uint64_t loss_permille;
@@ -1082,6 +1083,7 @@ static void report_status(slipstream_client_ctx_t* ctx, uint64_t now) {
 }
 
 static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
+    bool was_ready = ctx->ready;
     if (ctx->cnx != NULL) {
         /* QUIC streams cannot be replayed into another connection. Never drop
          * local sockets which have not yet been assigned a stream, though. */
@@ -1113,6 +1115,9 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver_t* resolver = &ctx->resolvers[i];
         resolver->attempted = false;
         resolver->qualified = false;
+        /* A tunnel that was working must not come back only after the
+         * exponential backoff of unrelated earlier failures. */
+        if (was_ready) resolver->backoff = resolver->retry_at = 0;
         resolver->path = (resolver_path_t){ .id = SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN };
         resolver->mtu_good_windows = 0;
         resolver->mtu_bad_windows = 0;
@@ -1148,9 +1153,20 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
                 ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE && ctx->server_address_count > limit &&
                 slot->cnx->path[0]->received == 0) timeout = 1500000;
             if (slot->cnx->cnx_state >= picoquic_state_disconnecting || elapsed(now, slot->started) >= timeout) {
+                /* Bytes received mean the resolver answered: the path works and
+                 * the failure is a server-side close or busy signal. Do not
+                 * shrink its MTU or park it behind an exponential backoff. */
+                bool answered = slot->cnx->path[0]->received > 0;
                 fprintf(stderr, "SSTREAM failed index=%zu\n", slot->index + 1);
-                if (!ctx->ready) slipstream_client_note_resolver_connect_timeout(ctx, slot->index, now);
-                penalize(&ctx->resolvers[slot->index], now);
+                if (!ctx->ready && !answered)
+                    slipstream_client_note_resolver_connect_timeout(ctx, slot->index, now);
+                resolver_t* failed = &ctx->resolvers[slot->index];
+                if (answered) {
+                    failed->backoff = 0;
+                    failed->retry_at = now + 500000;
+                } else {
+                    penalize(failed, now);
+                }
                 clear_attempt(slot);
             }
         }
@@ -1279,6 +1295,7 @@ static void sample_path(slipstream_client_ctx_t* ctx, size_t index, picoquic_pat
         sample->spurious = spurious;
         sample->sent_bytes = path->bytes_sent;
         sample->delivered_bytes = path->delivered;
+        sample->received_bytes = path->received;
         sample->transit = path->bytes_in_transit;
         sample->loss_since = now;
     } else {
@@ -1286,18 +1303,29 @@ static void sample_path(slipstream_client_ctx_t* ctx, size_t index, picoquic_pat
         if ((sent_bytes >= 4 * mtu && elapsed(now, sample->loss_since) >= 1000000) ||
             (sent_bytes > 0 && elapsed(now, sample->loss_since) >= 5000000)) {
             uint64_t delivered = path->delivered - sample->delivered_bytes;
+            uint64_t received = path->received - sample->received_bytes;
             int64_t transit_delta = (int64_t)path->bytes_in_transit - (int64_t)sample->transit;
             int64_t lost_bytes = (int64_t)sent_bytes - (int64_t)delivered - transit_delta;
             if (lost_bytes < 0) lost_bytes = 0;
             if ((uint64_t)lost_bytes > sent_bytes) lost_bytes = (int64_t)sent_bytes;
-            sample->loss_permille = (uint64_t)lost_bytes * 1000 / sent_bytes;
+            /* A path that mostly downloads carries our acknowledgements only.
+             * Peers never acknowledge an acknowledgement, so those bytes would
+             * always look lost; do not judge such a path by them. */
+            bool ack_dominated = received > sent_bytes;
+            sample->loss_permille = ack_dominated ? 0 : (uint64_t)lost_bytes * 1000 / sent_bytes;
             sample->sent_bytes = path->bytes_sent;
             sample->delivered_bytes = path->delivered;
+            sample->received_bytes = path->received;
             sample->transit = path->bytes_in_transit;
             sample->loss_since = now;
             sample->sent = sent;
             sample->lost = lost;
             sample->spurious = spurious;
+            if (ack_dominated) {
+                sample->bad_windows = 0;
+                resolver->mtu_bad_windows = 0;
+                return;
+            }
             if (sample->loss_permille >= SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE) {
                 if (sample->bad_windows < UINT8_MAX) sample->bad_windows++;
             } else sample->bad_windows = 0;

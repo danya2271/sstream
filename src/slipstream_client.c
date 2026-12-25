@@ -54,6 +54,7 @@ void client_sighandler(int signum) {
 #define RESOLVER_SILENT_TIMEOUT_US 3000000
 #define RESOLVER_HANDSHAKE_TIMEOUT_US 10000000
 #define RESOLVER_RETRY_MAX_US 120000000
+#define RESOLVER_HANDSHAKE_RETRY_MAX_US 8000000
 #define RESOLVER_STALL_US 6000000
 #define SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN UINT64_MAX
 #define SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE 200
@@ -67,7 +68,6 @@ void client_sighandler(int signum) {
 #define SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES 12
 #define SLIPSTREAM_RESOLVER_MTU_GROW_STEP_BYTES 16
 #define SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW 3
-#define SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER 0x80
 #define SLIPSTREAM_RESOLVER_MTU_BAD_WINDOWS 3
 #define SLIPSTREAM_RESOLVER_SAMPLE_STALE_US 12000000
 #define SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS 3
@@ -117,13 +117,8 @@ typedef struct {
     uint64_t rx_bytes;
     uint64_t last_rx;
     uint64_t rtt;
-    uint64_t sent;
-    uint64_t lost;
-    uint64_t spurious;
-    uint64_t sent_bytes;
+    uint64_t lost_bytes;
     uint64_t delivered_bytes;
-    uint64_t received_bytes;
-    uint64_t transit;
     uint64_t loss_since;
     uint64_t loss_permille;
     uint64_t cwin;
@@ -918,6 +913,9 @@ static void slipstream_client_apply_resolver_mtu(slipstream_client_ctx_t* client
 
     picoquic_path_t* path = client_ctx->cnx->path[path_index];
     size_t target_mtu = slipstream_client_clamp_adaptive_mtu(client_ctx->resolvers[resolver_index].send_mtu);
+    resolver_path_t* sample = &client_ctx->resolvers[resolver_index].path;
+    sample->share.query_limit = (unsigned)target_mtu;
+    path->app_path_ctx = &sample->share;
     if (target_mtu == 0 || path->send_mtu == target_mtu) {
         return;
     }
@@ -984,7 +982,8 @@ static void slipstream_client_note_resolver_connect_timeout(slipstream_client_ct
 static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* client_ctx,
                                                        size_t resolver_index,
                                                        uint64_t unique_path_id,
-                                                       uint64_t current_time) {
+                                                       uint64_t current_time,
+                                                       bool blocked) {
     resolver_t* resolver = &client_ctx->resolvers[resolver_index];
     size_t current_mtu = resolver->send_mtu;
     if (current_mtu == 0) current_mtu = client_query_payload_budget;
@@ -992,9 +991,7 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
     resolver->send_mtu = current_mtu;
 
     uint64_t loss_permille = resolver->path.loss_permille;
-    /* Shrink only on sustained near-total loss. A path that still delivers
-     * half its bytes is seeing delay, reordering or a multipath PTO, not a DNS
-     * resolver that rejects large packets; jitter alone never reaches this. */
+    /* A single loss burst or congestion-window collapse is not enough. */
     if (loss_permille >= SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE) {
         if (resolver->mtu_bad_windows < UINT8_MAX) resolver->mtu_bad_windows++;
         resolver->mtu_good_windows = 0;
@@ -1005,7 +1002,9 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
         }
         size_t floor = slipstream_client_adaptive_mtu_floor();
         if (current_mtu > floor) {
-            size_t step = current_mtu / 8;
+            /* When only PTO probes remain, try a useful fallback before
+             * the stall deadline. Keep gradual changes on delivering paths. */
+            size_t step = current_mtu / (blocked ? 4 : 8);
             if (step < SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES) {
                 step = SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES;
             }
@@ -1146,26 +1145,40 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
             ctx->next_probe = now;
         }
         if (slot->cnx != NULL) {
-            /* Give slow but responding DNS paths the full handshake timeout. */
-            uint64_t timeout = slot->cnx->cnx_state >= picoquic_state_client_handshake_start ||
-                ctx->server_address_count == 1 ? RESOLVER_HANDSHAKE_TIMEOUT_US : RESOLVER_SILENT_TIMEOUT_US;
-            if (timeout == RESOLVER_SILENT_TIMEOUT_US && !ctx->ready &&
-                ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE && ctx->server_address_count > limit &&
-                slot->cnx->path[0]->received == 0) timeout = 1500000;
-            if (slot->cnx->cnx_state >= picoquic_state_disconnecting || elapsed(now, slot->started) >= timeout) {
-                /* Bytes received mean the resolver answered: the path works and
-                 * the failure is a server-side close or busy signal. Do not
-                 * shrink its MTU or park it behind an exponential backoff. */
-                bool answered = slot->cnx->path[0]->received > 0;
-                fprintf(stderr, "SSTREAM failed index=%zu\n", slot->index + 1);
-                if (!ctx->ready && !answered)
-                    slipstream_client_note_resolver_connect_timeout(ctx, slot->index, now);
+            picoquic_cnx_t* cnx = slot->cnx;
+            /* path->received counts 1-RTT only. In particular a peer can
+             * terminate the handshake before even the first received packet
+             * is recorded. A close is not evidence that the MTU is too big. */
+            bool closed = cnx->cnx_state >= picoquic_state_disconnecting;
+            bool progress = cnx->nb_packets_received > 0 ||
+                cnx->cnx_state >= picoquic_state_client_handshake_start;
+            uint64_t timeout = progress || ctx->server_address_count == 1 ?
+                RESOLVER_HANDSHAKE_TIMEOUT_US : RESOLVER_SILENT_TIMEOUT_US;
+            if (!progress && !ctx->ready && ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE &&
+                ctx->server_address_count > limit) timeout = 1500000;
+            uint64_t age = elapsed(now, slot->started);
+            if (closed || age >= timeout) {
                 resolver_t* failed = &ctx->resolvers[slot->index];
-                if (answered) {
-                    failed->backoff = 0;
-                    failed->retry_at = now + 500000;
-                } else {
+                if (!closed && !progress) {
+                    /* Only silence triggers the Android resolver cooldown. */
+                    fprintf(stderr, "SSTREAM failed index=%zu\n", slot->index + 1);
+                    if (!ctx->ready) slipstream_client_note_resolver_connect_timeout(ctx, slot->index, now);
                     penalize(failed, now);
+                    if (ctx->server_address_count == 1) failed->retry_at = now + 1000000;
+                } else {
+                    /* Keep background probes conservative. During an outage
+                     * retry a transient refusal promptly, but back off if it persists. */
+                    if (ctx->ready) penalize(failed, now);
+                    else {
+                        failed->backoff = failed->backoff ?
+                            MIN(failed->backoff * 2, RESOLVER_HANDSHAKE_RETRY_MAX_US) : 1000000u;
+                        failed->retry_at = now + failed->backoff;
+                    }
+                    fprintf(stderr, "SSTREAM handshake index=%zu event=%s ms=%llu state=%d local=%llu remote=%llu app=%llu packets=%llu retry_ms=%llu\n",
+                        slot->index + 1, closed ? "closed" : "timeout", (unsigned long long)(age / 1000),
+                        (int)cnx->cnx_state, (unsigned long long)cnx->local_error,
+                        (unsigned long long)cnx->remote_error, (unsigned long long)cnx->remote_application_error,
+                        (unsigned long long)cnx->nb_packets_received, (unsigned long long)(failed->backoff / 1000));
                 }
                 clear_attempt(slot);
             }
@@ -1197,6 +1210,10 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
         } else if (!resolver->attempted) {
             index = i;
             break;
+        } else {
+            /* A fast refusal may cool down while the rest of the catalogue
+             * is being tried. Do not wait for a silent peer's longer delay. */
+            retry = MIN(retry, now + 1000);
         }
     }
     if (index == SIZE_MAX) {
@@ -1206,15 +1223,12 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
             for (size_t i = 0; i < ctx->server_address_count; ++i) ctx->resolvers[i].attempted = false;
             ctx->next_launch = MIN(retry, now + 30000000);
             if (retry == UINT64_MAX) ctx->next_launch = now + 1000000;
-            if (ctx->server_address_count == 1) {
-                ctx->next_launch = MIN(ctx->next_launch, now + 1000000);
-                ctx->resolvers[0].retry_at = ctx->next_launch;
-            }
         } else ctx->next_launch = now + 250000;
         return;
     }
     resolver_t* resolver = &ctx->resolvers[index];
     resolver->attempted = true;
+    resolver->retry_at = 0;
     ctx->cursor = (index + 1) % ctx->server_address_count;
     uint64_t stagger = RESOLVER_STAGGER_US;
     if (ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
@@ -1247,6 +1261,8 @@ static bool claim_connection(slipstream_client_ctx_t* ctx, picoquic_cnx_t* cnx, 
         resolver_t* resolver = &ctx->resolvers[slot->index];
         resolver->backoff = resolver->retry_at = 0;
         resolver->path.id = cnx->path[0]->unique_path_id;
+        resolver->path.share.query_limit = (unsigned)resolver->send_mtu;
+        cnx->path[0]->app_path_ctx = &resolver->path.share;
         resolver->path.last_rx = now;
         ctx->verified_count = ctx->available_count = 1;
         resolver->path.rtt = cnx->path[0]->rtt_sample;
@@ -1280,58 +1296,37 @@ static void sample_path(slipstream_client_ctx_t* ctx, size_t index, picoquic_pat
             sample->verified = true;
         }
     }
-    /* Loss from bytes actually sent, acknowledged and still in flight. Unlike
-     * nb_losses_found, a packet delayed by jitter and later acknowledged is
-     * subtracted again, and a multipath PTO does not inflate this forever. */
-    uint64_t sent = picoquic_get_sequence_number(ctx->cnx, path, picoquic_packet_context_application);
-    uint64_t lost = path->nb_losses_found;
-    uint64_t spurious = path->nb_spurious;
-    uint64_t mtu = path->send_mtu ? path->send_mtu : client_query_payload_budget;
+    /* Both counters use QUIC packet lengths before checksum overhead. The
+     * wire byte counters include the authentication tag and pure polls that
+     * expire without a loss notification. Never infer zero loss from RX > TX:
+     * even a busy download can have a failing return path. */
     sample->cwin = path->cwin;
-    if (sent < sample->sent || lost < sample->lost || spurious < sample->spurious ||
-        path->bytes_sent < sample->sent_bytes || path->delivered < sample->delivered_bytes) {
-        sample->sent = sent;
-        sample->lost = lost;
-        sample->spurious = spurious;
-        sample->sent_bytes = path->bytes_sent;
-        sample->delivered_bytes = path->delivered;
-        sample->received_bytes = path->received;
-        sample->transit = path->bytes_in_transit;
+    if (!sample->loss_since || path->delivered < sample->delivered_bytes ||
+        path->total_bytes_lost < sample->lost_bytes) {
         sample->loss_since = now;
-    } else {
-        uint64_t sent_bytes = path->bytes_sent - sample->sent_bytes;
-        if ((sent_bytes >= 4 * mtu && elapsed(now, sample->loss_since) >= 1000000) ||
-            (sent_bytes > 0 && elapsed(now, sample->loss_since) >= 5000000)) {
-            uint64_t delivered = path->delivered - sample->delivered_bytes;
-            uint64_t received = path->received - sample->received_bytes;
-            int64_t transit_delta = (int64_t)path->bytes_in_transit - (int64_t)sample->transit;
-            int64_t lost_bytes = (int64_t)sent_bytes - (int64_t)delivered - transit_delta;
-            if (lost_bytes < 0) lost_bytes = 0;
-            if ((uint64_t)lost_bytes > sent_bytes) lost_bytes = (int64_t)sent_bytes;
-            /* A path that mostly downloads carries our acknowledgements only.
-             * Peers never acknowledge an acknowledgement, so those bytes would
-             * always look lost; do not judge such a path by them. */
-            bool ack_dominated = received > sent_bytes;
-            sample->loss_permille = ack_dominated ? 0 : (uint64_t)lost_bytes * 1000 / sent_bytes;
-            sample->sent_bytes = path->bytes_sent;
-            sample->delivered_bytes = path->delivered;
-            sample->received_bytes = path->received;
-            sample->transit = path->bytes_in_transit;
-            sample->loss_since = now;
-            sample->sent = sent;
-            sample->lost = lost;
-            sample->spurious = spurious;
-            if (ack_dominated) {
-                sample->bad_windows = 0;
-                resolver->mtu_bad_windows = 0;
-                return;
-            }
-            if (sample->loss_permille >= SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE) {
-                if (sample->bad_windows < UINT8_MAX) sample->bad_windows++;
-            } else sample->bad_windows = 0;
-            slipstream_client_maybe_adapt_resolver_mtu(ctx, index, sample->id, now);
-        }
+        sample->lost_bytes = path->total_bytes_lost;
+        sample->delivered_bytes = path->delivered;
+        sample->loss_permille = 0;
+        sample->bad_windows = resolver->mtu_bad_windows = resolver->mtu_good_windows = 0;
+        return;
     }
+    uint64_t lost = path->total_bytes_lost - sample->lost_bytes;
+    uint64_t delivered = path->delivered - sample->delivered_bytes;
+    uint64_t total = lost + delivered;
+    uint64_t age = elapsed(now, sample->loss_since);
+    /* After repeated PTOs the sender may have credit for just one packet
+     * per second. Count new losses before the six-second stall deadline,
+     * but never reuse a stale counter or treat an idle window as success. */
+    bool blocked = lost && !delivered && path->nb_retransmit && path->nb_mtu_losses;
+    if (!total || age < 1000000 || (!blocked && total < 4 * path->send_mtu && age < 5000000)) return;
+    sample->loss_permille = lost * 1000 / total;
+    sample->loss_since = now;
+    sample->lost_bytes = path->total_bytes_lost;
+    sample->delivered_bytes = path->delivered;
+    if (sample->loss_permille >= SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE) {
+        if (sample->bad_windows < UINT8_MAX) sample->bad_windows++;
+    } else sample->bad_windows = 0;
+    slipstream_client_maybe_adapt_resolver_mtu(ctx, index, sample->id, now, blocked);
 }
 
 static void fill_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
@@ -1423,7 +1418,7 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver->backoff = resolver->retry_at = 0;
         resolver->path.bad_windows = resolver->path.slow = 0;
         resolver->path.up_rate = resolver->path.down_rate = resolver->path.loss_permille = 0;
-        resolver->path.measured = 0;
+        resolver->path.measured = resolver->path.loss_since = 0;
     }
     for (int i = 0; i < ctx->cnx->nb_paths; ++i) {
         picoquic_path_t* p = ctx->cnx->path[i];
@@ -1454,10 +1449,8 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     }
     if (now < ctx->next_health) return;
     if (adaptive) measure_delivery(ctx, now);
-    /* While a request is waiting on a path that delivers nothing, sample
-     * sooner: three lossy windows must be reachable within a few seconds. */
     ctx->next_health = now + (adaptive && ctx->path_budget == 1 && ctx->first_stream == NULL ?
-        (ctx->demand_since ? 1000000 : 5000000) : ctx->resolver_health_interval_us);
+        5000000 : ctx->resolver_health_interval_us);
     size_t count = 0;
     size_t best = SIZE_MAX;
     size_t live = SIZE_MAX;
@@ -1577,18 +1570,39 @@ static uint64_t resolver_tick(picoquic_quic_t* quic, slipstream_client_ctx_t* ct
             for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
                 if (ctx->attempts[i].cnx != NULL) clear_attempt(&ctx->attempts[i]);
             }
-            fprintf(stderr, "SSTREAM restart state=%d local=%llu remote=%llu frame=%llu reason=%s\n",
+            fprintf(stderr, "SSTREAM restart state=%d local=%llu remote=%llu app=%llu frame=%llu reason=%s\n",
                 (int)ctx->cnx->cnx_state, (unsigned long long)ctx->cnx->local_error,
-                (unsigned long long)ctx->cnx->remote_error, (unsigned long long)ctx->cnx->offending_frame_type,
+                (unsigned long long)ctx->cnx->remote_error, (unsigned long long)ctx->cnx->remote_application_error,
+                (unsigned long long)ctx->cnx->offending_frame_type,
                 ctx->cnx->local_error_reason ? ctx->cnx->local_error_reason : "none");
             start_search(ctx, now);
             slipstream_client_set_query_mtu(quic, client_query_payload_budget);
         }
     }
+    /* A physical-network change can arrive while there is no live tunnel
+     * to run adaptive_hints(). Wake the search without duplicating attempts. */
+    if (!ctx->ready && ctx->control && __atomic_exchange_n(&ctx->network_changed, 0, __ATOMIC_RELAXED)) {
+        for (size_t i = 0; i < ctx->server_address_count; ++i) {
+            resolver_t* resolver = &ctx->resolvers[i];
+            if (resolver->retry_at) resolver->attempted = false;
+            resolver->backoff = resolver->retry_at = 0;
+        }
+        ctx->next_launch = now;
+        fprintf(stderr, "SSTREAM network recheck searching\n");
+    }
     race_resolvers(quic, ctx, now);
     uint64_t deadline = now + 30000000;
     if (ctx->ready) {
         fill_paths(ctx, now);
+        /* A PTO resets picoquic's send_mtu to the connection-wide default;
+         * an ACK for an older, larger packet can do the same. Keep the
+         * resolver-specific cap in force between batches until recovery. */
+        for (int pi = 0; pi < ctx->cnx->nb_paths; ++pi) {
+            picoquic_path_t* path = ctx->cnx->path[pi];
+            const slipstream_share_t* share = path->app_path_ctx;
+            if (share && share->query_limit && path->send_mtu > share->query_limit)
+                slipstream_client_set_path_mtu(path, share->query_limit);
+        }
         deadline = ctx->next_health;
         if (!ctx->energy_saving_multipath && ctx->cnx->is_multipath_enabled)
             deadline = MIN(deadline, ctx->next_probe);

@@ -57,9 +57,14 @@ $ slipstream-client \
 ```
 
 Repeat `--resolver` to supply an ordered catalogue of same-family DNS endpoints.
-The client staggers QUIC handshakes by 160 ms, with a combined budget of six
-paths and in-flight probes. A silent candidate gets 3 seconds (10 seconds for a
-single candidate or a progressing handshake). Each failure cools down separately.
+The client staggers QUIC handshakes (160 ms by default, shorter in Adaptive)
+with a combined budget of six paths and in-flight probes. A silent candidate
+gets 3 seconds, or 1.5 seconds during a large Adaptive search. A single
+candidate or a progressing handshake gets 10 seconds. Only a silent timeout
+can reduce the connection MTU. `SSTREAM handshake` reports early close or
+incomplete handshake separately, with elapsed time and numeric QUIC errors.
+While searching, retries after these events back off from 1 to 8 seconds per
+candidate. An Android physical-network change can wake a waiting search.
 The first confirmed connection owns the local streams. Other candidates must
 pass an independent handshake and QUIC path validation before being counted.
 Healthy paths share the session; replacing a path does not replay TCP data.
@@ -126,12 +131,24 @@ controller at launch; the client does not switch it during a session.
 `verified`, the primary path's loss in parts per thousand and query MTU in
 bytes, interval TCP payload counters (`tx`, `rx`, `elapsed_ms`) and a list
 of `index:rtt_ms:loss` samples. Indices refer to the current launch only.
+Loss is the QUIC estimate for the outgoing path: newly declared lost bytes
+as a fraction of lost plus acknowledged bytes, excluding checksum overhead.
+It is not a measurement of DNS packet loss or of the download direction.
+Three consecutive high-loss windows can reduce a path's query limit; a
+retransmission timeout alone does not reset that limit to the default.
 
 To check the Adaptive transitions, slow receivers in both directions and
 eight concurrent echo streams on one session, run:
 
 ```sh
 unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts/test-adaptive.py build/slipstream-server build/slipstream-client'
+```
+
+To test an early server-busy response, a network change during search and
+an in-session DNS request-size limit with a byte-checked TCP echo, run:
+
+```sh
+unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts/test-resolver-recovery.py build/slipstream-server build/slipstream-client'
 ```
 
 For a reproducible desktop baseline, enable counters explicitly:

@@ -10,6 +10,7 @@
 typedef struct {
     uint64_t epoch, origin;
     unsigned weight;
+    unsigned query_limit; /* Optional client-side resolver cap, independent of weight. */
 } slipstream_share_t;
 
 static inline uint64_t slipstream_send_rank(slipstream_share_t* share, uint64_t now,

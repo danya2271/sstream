@@ -56,20 +56,19 @@ void client_sighandler(int signum) {
 #define RESOLVER_RETRY_MAX_US 120000000
 #define RESOLVER_STALL_US 6000000
 #define SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN UINT64_MAX
-#define SLIPSTREAM_RESOLVER_HEALTH_MIN_SENT_DELTA 16
 #define SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE 200
 #define SLIPSTREAM_RESOLVER_SWITCH_SCORE_MARGIN_US 250000
 #define SLIPSTREAM_RESOLVER_LOSS_SCORE_US_PER_PERMILLE 4000
-#define SLIPSTREAM_RESOLVER_MTU_MIN_BYTES 80
-#define SLIPSTREAM_RESOLVER_MTU_BAD_LOSS_PERMILLE 100
-#define SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE 250
-#define SLIPSTREAM_RESOLVER_MTU_RECOVERY_LOSS_PERMILLE 20
-#define SLIPSTREAM_RESOLVER_MTU_BACKOFF_INTERVAL_US 1000000
-#define SLIPSTREAM_RESOLVER_MTU_GROW_INTERVAL_US 5000000
+#define SLIPSTREAM_RESOLVER_MTU_MIN_BYTES 96
+#define SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE 500
+#define SLIPSTREAM_RESOLVER_MTU_RECOVERY_LOSS_PERMILLE 40
+#define SLIPSTREAM_RESOLVER_MTU_BACKOFF_INTERVAL_US 2000000
+#define SLIPSTREAM_RESOLVER_MTU_GROW_INTERVAL_US 2000000
 #define SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES 12
-#define SLIPSTREAM_RESOLVER_MTU_GROW_STEP_BYTES 8
-#define SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW 5
+#define SLIPSTREAM_RESOLVER_MTU_GROW_STEP_BYTES 16
+#define SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW 3
 #define SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER 0x80
+#define SLIPSTREAM_RESOLVER_MTU_BAD_WINDOWS 3
 #define SLIPSTREAM_RESOLVER_SAMPLE_STALE_US 12000000
 #define SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS 3
 
@@ -120,6 +119,11 @@ typedef struct {
     uint64_t rtt;
     uint64_t sent;
     uint64_t lost;
+    uint64_t spurious;
+    uint64_t sent_bytes;
+    uint64_t delivered_bytes;
+    uint64_t transit;
+    uint64_t loss_since;
     uint64_t loss_permille;
     uint64_t cwin;
     uint8_t bad_windows;
@@ -136,6 +140,7 @@ typedef struct {
     size_t send_mtu;
     uint64_t mtu_adjusted_at;
     uint8_t mtu_good_windows;
+    uint8_t mtu_bad_windows;
     bool attempted;
     bool qualified;
 } resolver_t;
@@ -979,79 +984,59 @@ static void slipstream_client_maybe_adapt_resolver_mtu(slipstream_client_ctx_t* 
                                                        size_t resolver_index,
                                                        uint64_t unique_path_id,
                                                        uint64_t current_time) {
-    size_t current_mtu = client_ctx->resolvers[resolver_index].send_mtu;
-    if (current_mtu == 0) {
-        current_mtu = client_query_payload_budget;
-    }
+    resolver_t* resolver = &client_ctx->resolvers[resolver_index];
+    size_t current_mtu = resolver->send_mtu;
+    if (current_mtu == 0) current_mtu = client_query_payload_budget;
     current_mtu = slipstream_client_clamp_adaptive_mtu(current_mtu);
-    client_ctx->resolvers[resolver_index].send_mtu = current_mtu;
+    resolver->send_mtu = current_mtu;
 
-    uint64_t loss_permille = client_ctx->resolvers[resolver_index].path.loss_permille;
-    bool cwin_collapsed = client_ctx->resolvers[resolver_index].path.cwin > 0 &&
-        client_ctx->resolvers[resolver_index].path.cwin <= 2 * current_mtu;
-    bool bad_window = loss_permille >= SLIPSTREAM_RESOLVER_MTU_BAD_LOSS_PERMILLE ||
-        (cwin_collapsed && loss_permille > 0);
-
-    if (bad_window) {
-        const bool sharp_loss = loss_permille >= SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE ||
-            cwin_collapsed;
-        if (!sharp_loss && client_ctx->resolvers[resolver_index].mtu_good_windows !=
-            SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER) {
-            client_ctx->resolvers[resolver_index].mtu_good_windows =
-                SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER;
-            return;
-        }
-
-        uint64_t last_adjusted = client_ctx->resolvers[resolver_index].mtu_adjusted_at;
-        if (last_adjusted != 0 &&
-            current_time - last_adjusted < SLIPSTREAM_RESOLVER_MTU_BACKOFF_INTERVAL_US) {
+    uint64_t loss_permille = resolver->path.loss_permille;
+    /* Shrink only on sustained near-total loss. A path that still delivers
+     * half its bytes is seeing delay, reordering or a multipath PTO, not a DNS
+     * resolver that rejects large packets; jitter alone never reaches this. */
+    if (loss_permille >= SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE) {
+        if (resolver->mtu_bad_windows < UINT8_MAX) resolver->mtu_bad_windows++;
+        resolver->mtu_good_windows = 0;
+        if (resolver->mtu_bad_windows < SLIPSTREAM_RESOLVER_MTU_BAD_WINDOWS) return;
+        if (resolver->mtu_adjusted_at != 0 &&
+            current_time - resolver->mtu_adjusted_at < SLIPSTREAM_RESOLVER_MTU_BACKOFF_INTERVAL_US) {
             return;
         }
         size_t floor = slipstream_client_adaptive_mtu_floor();
         if (current_mtu > floor) {
-            size_t step = current_mtu / (sharp_loss ? 3 : 5);
+            size_t step = current_mtu / 8;
             if (step < SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES) {
                 step = SLIPSTREAM_RESOLVER_MTU_STEP_MIN_BYTES;
             }
             size_t next_mtu = current_mtu > step ? current_mtu - step : floor;
-            if (next_mtu < floor) {
-                next_mtu = floor;
-            }
-            client_ctx->resolvers[resolver_index].send_mtu = next_mtu;
-            client_ctx->resolvers[resolver_index].mtu_adjusted_at = current_time;
-            client_ctx->resolvers[resolver_index].mtu_good_windows = 0;
+            if (next_mtu < floor) next_mtu = floor;
+            resolver->send_mtu = next_mtu;
+            resolver->mtu_adjusted_at = current_time;
+            resolver->mtu_bad_windows = 0;
+            resolver->mtu_good_windows = 0;
             slipstream_client_apply_resolver_mtu(client_ctx, resolver_index, unique_path_id, "reduced");
         }
         return;
     }
 
-    if (loss_permille <= SLIPSTREAM_RESOLVER_MTU_RECOVERY_LOSS_PERMILLE && !cwin_collapsed) {
-        if (client_ctx->resolvers[resolver_index].mtu_good_windows ==
-            SLIPSTREAM_RESOLVER_MTU_BAD_WINDOW_MARKER) {
-            client_ctx->resolvers[resolver_index].mtu_good_windows = 0;
-        }
-        if (client_ctx->resolvers[resolver_index].mtu_good_windows < UINT8_MAX) {
-            client_ctx->resolvers[resolver_index].mtu_good_windows++;
-        }
-        if (client_ctx->resolvers[resolver_index].mtu_good_windows >=
-            SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW &&
+    resolver->mtu_bad_windows = 0;
+    if (loss_permille <= SLIPSTREAM_RESOLVER_MTU_RECOVERY_LOSS_PERMILLE) {
+        if (resolver->mtu_good_windows < UINT8_MAX) resolver->mtu_good_windows++;
+        if (resolver->mtu_good_windows >= SLIPSTREAM_RESOLVER_MTU_GOOD_WINDOWS_TO_GROW &&
             current_mtu < client_query_payload_budget) {
-            uint64_t last_adjusted = client_ctx->resolvers[resolver_index].mtu_adjusted_at;
-            if (last_adjusted != 0 &&
-                current_time - last_adjusted < SLIPSTREAM_RESOLVER_MTU_GROW_INTERVAL_US) {
+            if (resolver->mtu_adjusted_at != 0 &&
+                current_time - resolver->mtu_adjusted_at < SLIPSTREAM_RESOLVER_MTU_GROW_INTERVAL_US) {
                 return;
             }
             size_t next_mtu = current_mtu + SLIPSTREAM_RESOLVER_MTU_GROW_STEP_BYTES;
-            if (next_mtu > client_query_payload_budget) {
-                next_mtu = client_query_payload_budget;
-            }
-            client_ctx->resolvers[resolver_index].send_mtu = next_mtu;
-            client_ctx->resolvers[resolver_index].mtu_adjusted_at = current_time;
-            client_ctx->resolvers[resolver_index].mtu_good_windows = 0;
+            if (next_mtu > client_query_payload_budget) next_mtu = client_query_payload_budget;
+            resolver->send_mtu = next_mtu;
+            resolver->mtu_adjusted_at = current_time;
+            resolver->mtu_good_windows = 0;
             slipstream_client_apply_resolver_mtu(client_ctx, resolver_index, unique_path_id, "raised");
         }
     } else {
-        client_ctx->resolvers[resolver_index].mtu_good_windows = 0;
+        resolver->mtu_good_windows = 0;
     }
 }
 
@@ -1130,6 +1115,7 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver->qualified = false;
         resolver->path = (resolver_path_t){ .id = SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN };
         resolver->mtu_good_windows = 0;
+        resolver->mtu_bad_windows = 0;
         resolver->send_mtu = slipstream_client_clamp_connect_mtu(resolver->send_mtu);
     }
     if (ctx->last_good < ctx->server_address_count && ctx->resolvers[ctx->last_good].retry_at <= now)
@@ -1278,20 +1264,45 @@ static void sample_path(slipstream_client_ctx_t* ctx, size_t index, picoquic_pat
             sample->verified = true;
         }
     }
+    /* Loss from bytes actually sent, acknowledged and still in flight. Unlike
+     * nb_losses_found, a packet delayed by jitter and later acknowledged is
+     * subtracted again, and a multipath PTO does not inflate this forever. */
     uint64_t sent = picoquic_get_sequence_number(ctx->cnx, path, picoquic_packet_context_application);
     uint64_t lost = path->nb_losses_found;
+    uint64_t spurious = path->nb_spurious;
+    uint64_t mtu = path->send_mtu ? path->send_mtu : client_query_payload_budget;
     sample->cwin = path->cwin;
-    if (sent < sample->sent || lost < sample->lost) {
+    if (sent < sample->sent || lost < sample->lost || spurious < sample->spurious ||
+        path->bytes_sent < sample->sent_bytes || path->delivered < sample->delivered_bytes) {
         sample->sent = sent;
         sample->lost = lost;
-    } else if (sent - sample->sent >= SLIPSTREAM_RESOLVER_HEALTH_MIN_SENT_DELTA) {
-        sample->loss_permille = MIN(1000u, (lost - sample->lost) * 1000 / (sent - sample->sent));
-        sample->sent = sent;
-        sample->lost = lost;
-        if (sample->loss_permille >= SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE) {
-            if (sample->bad_windows < UINT8_MAX) sample->bad_windows++;
-        } else sample->bad_windows = 0;
-        slipstream_client_maybe_adapt_resolver_mtu(ctx, index, sample->id, now);
+        sample->spurious = spurious;
+        sample->sent_bytes = path->bytes_sent;
+        sample->delivered_bytes = path->delivered;
+        sample->transit = path->bytes_in_transit;
+        sample->loss_since = now;
+    } else {
+        uint64_t sent_bytes = path->bytes_sent - sample->sent_bytes;
+        if ((sent_bytes >= 4 * mtu && elapsed(now, sample->loss_since) >= 1000000) ||
+            (sent_bytes > 0 && elapsed(now, sample->loss_since) >= 5000000)) {
+            uint64_t delivered = path->delivered - sample->delivered_bytes;
+            int64_t transit_delta = (int64_t)path->bytes_in_transit - (int64_t)sample->transit;
+            int64_t lost_bytes = (int64_t)sent_bytes - (int64_t)delivered - transit_delta;
+            if (lost_bytes < 0) lost_bytes = 0;
+            if ((uint64_t)lost_bytes > sent_bytes) lost_bytes = (int64_t)sent_bytes;
+            sample->loss_permille = (uint64_t)lost_bytes * 1000 / sent_bytes;
+            sample->sent_bytes = path->bytes_sent;
+            sample->delivered_bytes = path->delivered;
+            sample->transit = path->bytes_in_transit;
+            sample->loss_since = now;
+            sample->sent = sent;
+            sample->lost = lost;
+            sample->spurious = spurious;
+            if (sample->loss_permille >= SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE) {
+                if (sample->bad_windows < UINT8_MAX) sample->bad_windows++;
+            } else sample->bad_windows = 0;
+            slipstream_client_maybe_adapt_resolver_mtu(ctx, index, sample->id, now);
+        }
     }
 }
 
@@ -1415,8 +1426,10 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     }
     if (now < ctx->next_health) return;
     if (adaptive) measure_delivery(ctx, now);
+    /* While a request is waiting on a path that delivers nothing, sample
+     * sooner: three lossy windows must be reachable within a few seconds. */
     ctx->next_health = now + (adaptive && ctx->path_budget == 1 && ctx->first_stream == NULL ?
-        5000000 : ctx->resolver_health_interval_us);
+        (ctx->demand_since ? 1000000 : 5000000) : ctx->resolver_health_interval_us);
     size_t count = 0;
     size_t best = SIZE_MAX;
     size_t live = SIZE_MAX;
@@ -1472,27 +1485,44 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     size_t available = 0;
     size_t cap = adaptive && ctx->direction && ctx->tier.cap ? MIN(ctx->tier.cap, ctx->path_budget) : ctx->path_budget;
     size_t secondary_slots = cap - 1;
+    bool active_rank[SLIPSTREAM_MAX_RESOLVER_PATHS] = {0};
+    /* Prefer healthy peers, but a shared lossy network must not turn every
+     * non-primary path into a standby. Fill spare slots with the best of the
+     * remaining paths and let their measured share limit their traffic.
+     * Index by rank: resolver indices can exceed the six-path array. */
     for (size_t rank = 0; rank < count; ++rank) {
-        size_t i = ranked[rank];
-        resolver_path_t* sample = &ctx->resolvers[i].path;
-        int pi = picoquic_get_path_id_from_unique(cnx, sample->id);
-        if (pi < 0) continue;
+        resolver_path_t* sample = &ctx->resolvers[ranked[rank]].path;
         if (adaptive && fastest != UINT64_MAX) {
             uint64_t threshold = sample->slow ? MAX(fastest * 3 / 2, fastest + 30000) :
                 MAX(fastest * 2, fastest + 50000);
             sample->slow = sample->rtt > threshold;
         }
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t rank = 0; rank < count && secondary_slots > 0; ++rank) {
+            size_t i = ranked[rank];
+            resolver_path_t* sample = &ctx->resolvers[i].path;
+            if (i == ctx->active_resolver_index || active_rank[rank]) continue;
+            bool impaired_peer = sample->slow ||
+                sample->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS;
+            if (pass == 0 && impaired_peer) continue;
+            if (pass == 1 && !impaired_peer) continue;
+            active_rank[rank] = true;
+            secondary_slots--;
+        }
+    }
+    for (size_t rank = 0; rank < count; ++rank) {
+        size_t i = ranked[rank];
+        resolver_path_t* sample = &ctx->resolvers[i].path;
+        int pi = picoquic_get_path_id_from_unique(cnx, sample->id);
+        if (pi < 0) continue;
         bool primary = i == ctx->active_resolver_index;
-        bool standby = !primary && (secondary_slots == 0 || sample->slow ||
-            sample->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS);
+        bool standby = !primary && !active_rank[rank];
         if (adaptive && peak && ctx->direction) {
             uint64_t rate = path_rate(sample, ctx->direction);
             sample->share.weight = slipstream_weight(rate, peak);
         }
-        if (!standby) {
-            if (!primary) --secondary_slots;
-            available++;
-        }
+        if (!standby) available++;
         if (cnx->is_multipath_enabled && cnx->path[pi]->path_is_standby != standby)
             picoquic_set_path_status(cnx, sample->id, standby ?
                 picoquic_path_status_standby : picoquic_path_status_available);

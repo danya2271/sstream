@@ -117,6 +117,7 @@ typedef struct {
     uint64_t rx_bytes;
     uint64_t last_rx;
     uint64_t rtt;
+    uint64_t lost_packets;
     uint64_t lost_bytes;
     uint64_t delivered_bytes;
     uint64_t loss_since;
@@ -127,6 +128,8 @@ typedef struct {
     bool slow;
     slipstream_share_t share;
     uint64_t measured, last_delivered, last_received, up_rate, down_rate;
+    uint64_t last_lost;
+    uint64_t probe_progress, probe_sequence, last_empty;
 } resolver_path_t;
 
 typedef struct {
@@ -180,7 +183,7 @@ typedef struct st_slipstream_client_ctx_t {
     size_t cursor;
     size_t verified_count;
     uint64_t next_launch;
-    uint64_t next_health;
+    uint64_t next_health, next_liveness;
     uint64_t next_probe;
     uint64_t next_selection;
     uint64_t last_progress;
@@ -687,6 +690,23 @@ ssize_t client_decode(void* slot_p, void* callback_ctx, unsigned char** dest_buf
             client_ctx->metrics_dns_responses++;
             client_ctx->metrics_dns_response_bytes += src_buf_len;
         }
+        /* Empty DNS replies are not authenticated QUIC progress. They can
+         * delay an aggressive recheck, never qualify a path or reset the
+         * session watchdog. Only consider current, validated endpoints. */
+        if (client_ctx && client_ctx->ready && client_ctx->cnx && peer_addr &&
+            client_ctx->cnx->is_multipath_enabled &&
+            query->qdcount == 1 && query->questions[0].type == RR_TXT) {
+            picoquic_cnx_t* cnx = client_ctx->cnx;
+            for (int pi = 0; pi < cnx->nb_paths; ++pi) {
+                picoquic_path_t* path = cnx->path[pi];
+                if (!path->challenge_verified || path->path_is_demoted ||
+                    picoquic_compare_addr((struct sockaddr*)&path->peer_addr, (struct sockaddr*)peer_addr)) continue;
+                size_t i = slipstream_client_find_resolver_by_path_id(client_ctx, cnx, path->unique_path_id);
+                if (i != SIZE_MAX && client_ctx->resolvers[i].path.id == path->unique_path_id)
+                    client_ctx->resolvers[i].path.last_empty = picoquic_current_time();
+                break;
+            }
+        }
         slipstream_client_note_empty_poll((slipstream_client_ctx_t*)callback_ctx);
         return 0;
     }
@@ -1099,6 +1119,7 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->reconnect_pending = false;
     ctx->energy_policy_sent = false;
     ctx->next_launch = now;
+    ctx->next_liveness = 0;
     ctx->verified_count = ctx->available_count = 0;
     ctx->last_activity = ctx->burst_until = ctx->bulk_until = 0;
     ctx->traffic_window = ctx->traffic_bytes = 0;
@@ -1301,31 +1322,51 @@ static void sample_path(slipstream_client_ctx_t* ctx, size_t index, picoquic_pat
      * expire without a loss notification. Never infer zero loss from RX > TX:
      * even a busy download can have a failing return path. */
     sample->cwin = path->cwin;
-    if (!sample->loss_since || path->delivered < sample->delivered_bytes ||
+    if (!sample->loss_since || path->nb_losses_found < sample->lost_packets ||
+        path->delivered < sample->delivered_bytes ||
         path->total_bytes_lost < sample->lost_bytes) {
         sample->loss_since = now;
+        sample->lost_packets = path->nb_losses_found;
         sample->lost_bytes = path->total_bytes_lost;
         sample->delivered_bytes = path->delivered;
         sample->loss_permille = 0;
         sample->bad_windows = resolver->mtu_bad_windows = resolver->mtu_good_windows = 0;
         return;
     }
+    uint64_t packets = path->nb_losses_found - sample->lost_packets;
     uint64_t lost = path->total_bytes_lost - sample->lost_bytes;
     uint64_t delivered = path->delivered - sample->delivered_bytes;
     uint64_t total = lost + delivered;
     uint64_t age = elapsed(now, sample->loss_since);
-    /* After repeated PTOs the sender may have credit for just one packet
-     * per second. Count new losses before the six-second stall deadline,
-     * but never reuse a stale counter or treat an idle window as success. */
-    bool blocked = lost && !delivered && path->nb_retransmit && path->nb_mtu_losses;
-    if (!total || age < 1000000 || (!blocked && total < 4 * path->send_mtu && age < 5000000)) return;
+    /* A path in PTO can have credit for just one packet per second.
+     * Close the sample even if it still contains earlier ACKs. Otherwise
+     * a few successful polls can mask the next three full-size losses
+     * until the six-second stall deadline. Keep the delivery and size
+     * checks below: a PTO alone is not evidence of an MTU problem. */
+    bool timed_out = lost && path->nb_retransmit && path->nb_mtu_losses;
+    bool blocked = timed_out && !delivered;
+    if (!total || age < 1000000 || (!timed_out && total < 4 * path->send_mtu && age < 5000000)) return;
     sample->loss_permille = lost * 1000 / total;
+    sample->lost_packets = path->nb_losses_found;
     sample->loss_since = now;
     sample->lost_bytes = path->total_bytes_lost;
     sample->delivered_bytes = path->delivered;
     if (sample->loss_permille >= SLIPSTREAM_RESOLVER_BAD_LOSS_PERMILLE) {
         if (sample->bad_windows < UINT8_MAX) sample->bad_windows++;
     } else sample->bad_windows = 0;
+    /* picoquic counts timer losses even for short packets as MTU losses.
+     * Compare the mean lost packet size with this resolver's actual limit.
+     * Substantial delivery despite losses suggests congestion rather than
+     * a size limit. Keep the loss signal for ranking in either case. */
+    if (sample->loss_permille >= SLIPSTREAM_RESOLVER_MTU_SHARP_LOSS_PERMILLE) {
+        size_t tag = picoquic_get_checksum_length(ctx->cnx, picoquic_epoch_1rtt);
+        uint64_t mean = packets ? lost / packets + tag : 0;
+        if (mean * 10 < resolver->send_mtu * 9 || !path->nb_mtu_losses ||
+            (delivered >= 2 * resolver->send_mtu && sample->loss_permille < 900)) {
+            resolver->mtu_bad_windows = resolver->mtu_good_windows = 0;
+            return;
+        }
+    }
     slipstream_client_maybe_adapt_resolver_mtu(ctx, index, sample->id, now, blocked);
 }
 
@@ -1370,22 +1411,39 @@ static void measure_delivery(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->measure_tx = ctx->tx_bytes;
     ctx->measure_rx = ctx->metrics_stream_data_bytes;
     ctx->last_measure = now;
-    ctx->direction = dt > 2500000 || MAX(tx, rx) < 32768 ? 0 : tx > rx ? 1 : 2;
-    slipstream_tier(&ctx->tier, now, (unsigned)ctx->available_count, ctx->direction,
-                    MAX(tx, rx) * 1000000 / dt);
+    /* A rate-limited upload can keep the bulk tier busy well below 32 KiB/s.
+     * Weight those paths too, without starting path-count trials on trickles. */
+    uint64_t rate = MAX(tx, rx) * 1000000 / dt;
+    bool trial = dt <= 2500000 && MAX(tx, rx) >= 32768;
+    bool upload = dt <= 2500000 && tx > rx && rate >= 8192 && now < ctx->bulk_until;
+    ctx->direction = trial ? (tx > rx ? 1 : 2) : (upload ? 1 : 0);
+    slipstream_tier(&ctx->tier, now, (unsigned)ctx->available_count, trial ? ctx->direction : 0, rate);
     for (int pi = 0; pi < ctx->cnx->nb_paths; ++pi) {
         picoquic_path_t* path = ctx->cnx->path[pi];
         size_t i = slipstream_client_find_resolver_by_path_id(ctx, ctx->cnx, path->unique_path_id);
         if (i == SIZE_MAX) continue;
         resolver_path_t* sample = &ctx->resolvers[i].path;
+        sample->share.upload_gap_us = 0;
         if (sample->measured && sample->id == path->unique_path_id && !path->path_is_standby &&
             path->delivered >= sample->last_delivered && path->received >= sample->last_received) {
             uint64_t up = (path->delivered - sample->last_delivered) * 1000000 / dt;
             uint64_t down = (path->received - sample->last_received) * 1000000 / dt;
-            if (ctx->direction == 1) sample->up_rate = (sample->up_rate * 2 + up) / 3;
+            if (ctx->direction == 1) {
+                sample->up_rate = (sample->up_rate * 2 + up) / 3;
+                uint64_t good = path->delivered - sample->last_delivered;
+                uint64_t lost = path->total_bytes_lost > sample->last_lost ?
+                    path->total_bytes_lost - sample->last_lost : 0;
+                /* At least eight packets of delivery and 20% loss. Space bulk
+                 * sends at 65% of the observed delivery interval, allowing
+                 * headroom to recover. Re-evaluate on every sample. */
+                if (path->send_mtu && good >= 8 * path->send_mtu && lost >= (good + 3) / 4) {
+                    sample->share.upload_gap_us = MIN(45000u, path->send_mtu * dt * 13 / (good * 20));
+                }
+            }
             if (ctx->direction == 2) sample->down_rate = (sample->down_rate * 2 + down) / 3;
         }
         sample->last_delivered = path->delivered;
+        sample->last_lost = path->total_bytes_lost;
         sample->last_received = path->received;
         sample->measured = now;
     }
@@ -1419,6 +1477,8 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver->path.bad_windows = resolver->path.slow = 0;
         resolver->path.up_rate = resolver->path.down_rate = resolver->path.loss_permille = 0;
         resolver->path.measured = resolver->path.loss_since = 0;
+        resolver->path.share.upload_gap_us = 0;
+        resolver->path.probe_progress = resolver->path.last_empty = 0;
     }
     for (int i = 0; i < ctx->cnx->nb_paths; ++i) {
         picoquic_path_t* p = ctx->cnx->path[i];
@@ -1429,6 +1489,69 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->cnx->is_poll_requested = 1;
     picoquic_reinsert_by_wake_time(ctx->cnx->quic, ctx->cnx, now);
     fprintf(stderr, "SSTREAM network recheck\n");
+}
+
+/* A path with outstanding retransmissions can retain stream frames even
+ * when another path is answering. Only recover between packet batches, and
+ * keep at least one recently progressing verified route untouched. */
+static void recheck_silent_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
+    picoquic_cnx_t* cnx = ctx->cnx;
+    if (now < ctx->next_liveness || !ctx->first_stream || !cnx->is_multipath_enabled ||
+        cnx->nb_paths < 2 || cnx->cnx_state != picoquic_state_ready) return;
+    ctx->next_liveness = now + 200000;
+    uint64_t freshest = 0;
+    size_t pending[SLIPSTREAM_MAX_RESOLVER_PATHS];
+    size_t count = 0;
+    for (int pi = 0; pi < cnx->nb_paths; ++pi) {
+        picoquic_path_t* path = cnx->path[pi];
+        if (!path->challenge_verified || path->challenge_failed || path->path_is_demoted ||
+            !path->p_remote_cnxid || path->path_is_standby) continue;
+        size_t i = slipstream_client_find_resolver_by_path_id(ctx, cnx, path->unique_path_id);
+        if (i == SIZE_MAX) continue;
+        resolver_path_t* sample = &ctx->resolvers[i].path;
+        if (!sample->verified || sample->id != path->unique_path_id) continue;
+        /* The connection-wide receive timestamp includes unrelated paths.
+         * Compare per-path QUIC receive/ACK times, not the sampling time:
+         * several paths can stop responding in the same sampling period. */
+        picoquic_sack_item_t* last = picoquic_sack_last_item(&path->ack_ctx.sack_list);
+        uint64_t progress = path->pkt_ctx.highest_acknowledged_time;
+        if (last && last->time_created > progress) progress = last->time_created;
+        if (progress > sample->probe_progress) {
+            sample->probe_progress = progress;
+            sample->probe_sequence = path->pkt_ctx.send_sequence;
+        }
+        if (!sample->probe_progress) continue;
+        uint64_t age = elapsed(now, sample->probe_progress);
+        freshest = MAX(freshest, sample->probe_progress);
+        /* Poll packets can expire without incrementing nb_retransmit. Do
+         * not mistake a quiet path for a broken one: require either a PTO
+         * or several packets sent since the last authenticated progress. */
+        uint64_t seq = path->pkt_ctx.send_sequence;
+        bool unanswered = seq >= sample->probe_sequence && seq - sample->probe_sequence >= 3;
+        if (!path->nb_retransmit && !unanswered) continue;
+        if (age < MAX(750000u, 6 * path->smoothed_rtt)) continue;
+        if (age < 1800000 && elapsed(now, sample->last_empty) < 600000) continue;
+        if (count < SLIPSTREAM_MAX_RESOLVER_PATHS) pending[count++] = i;
+    }
+    if (!count || elapsed(now, freshest) > 1800000) return;
+    bool changed = false;
+    for (size_t n = 0; n < count; ++n) {
+        size_t i = pending[n];
+        resolver_path_t* sample = &ctx->resolvers[i].path;
+        if (sample->probe_progress >= freshest) continue;
+        int pi = picoquic_get_path_id_from_unique(cnx, sample->id);
+        if (pi < 0) continue;
+        picoquic_set_path_challenge(cnx, pi, now);
+        picoquic_retransmit_demoted_path(cnx, cnx->path[pi], now);
+        sample->probe_sequence = cnx->path[pi]->pkt_ctx.send_sequence;
+        changed = true;
+        fprintf(stderr, "SSTREAM recheck index=%zu pto=%llu\n", i + 1,
+                (unsigned long long)cnx->path[pi]->nb_retransmit);
+    }
+    if (changed) {
+        ctx->next_health = now;
+        picoquic_reinsert_by_wake_time(cnx->quic, cnx, now);
+    }
 }
 
 static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
@@ -1447,6 +1570,7 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
             ctx->next_health = now;
         }
     }
+    recheck_silent_paths(ctx, now);
     if (now < ctx->next_health) return;
     if (adaptive) measure_delivery(ctx, now);
     ctx->next_health = now + (adaptive && ctx->path_budget == 1 && ctx->first_stream == NULL ?

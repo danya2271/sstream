@@ -68,6 +68,12 @@ candidate. An Android physical-network change can wake a waiting search.
 The first confirmed connection owns the local streams. Other candidates must
 pass an independent handshake and QUIC path validation before being counted.
 Healthy paths share the session; replacing a path does not replay TCP data.
+During a transfer the client can revalidate a silent route and requeue its
+outstanding packets on the same connection. `SSTREAM recheck index=N pto=P`
+requires a PTO or three sends without QUIC progress, at least 750 ms and
+six smoothed RTTs of silence, and newer QUIC activity on another validated
+route within 1.8 s. An empty DNS reply can delay this check but cannot
+qualify a route, confirm delivery or reset the connection watchdog.
 If all paths stall under load, a fresh connection is needed and applications
 must reconnect any streams already assigned to the old connection.
 
@@ -134,8 +140,17 @@ of `index:rtt_ms:loss` samples. Indices refer to the current launch only.
 Loss is the QUIC estimate for the outgoing path: newly declared lost bytes
 as a fraction of lost plus acknowledged bytes, excluding checksum overhead.
 It is not a measurement of DNS packet loss or of the download direction.
-Three consecutive high-loss windows can reduce a path's query limit; a
-retransmission timeout alone does not reset that limit to the default.
+Query limit reductions require three consecutive high-loss windows with
+MTU-loss evidence and a mean lost packet size of at least 90% of the limit.
+Sustained delivery suppresses reductions unless estimated loss reaches 90%.
+A retransmission timeout alone does not reset the limit to the default.
+
+Adaptive uses delivery weights for bulk uploads from 8 KiB/s, without
+lowering the threshold for path-count trials. During an upload, paths with
+at least eight MTUs of acknowledged data and at least 20% estimated loss
+get additional spacing of up to 45 ms based on their individual delivery
+rates. The interval is recalculated each sample and cleared on network
+change. QUIC still controls pacing, congestion windows and retransmissions.
 
 To check the Adaptive transitions, slow receivers in both directions and
 eight concurrent echo streams on one session, run:

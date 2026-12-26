@@ -8,10 +8,19 @@
  * scheduler (priority, pacing and congestion window). Use a short epoch so
  * a path returning from standby never has a large backlog to catch up on. */
 typedef struct {
-    uint64_t epoch, origin;
+    uint64_t epoch, origin, upload_gap_us;
     unsigned weight;
     unsigned query_limit; /* Optional client-side resolver cap, independent of weight. */
 } slipstream_share_t;
+
+/* Optional additional spacing for an Adaptive upload. A zero interval
+ * leaves QUIC pacing unchanged. Never postpone an earlier wake-up. */
+static inline bool slipstream_upload_ready(const slipstream_share_t* share, uint64_t now,
+                                           uint64_t last, uint64_t* wake) {
+    if (!share || !share->upload_gap_us || now >= last + share->upload_gap_us) return true;
+    if (*wake > last + share->upload_gap_us) *wake = last + share->upload_gap_us;
+    return false;
+}
 
 static inline uint64_t slipstream_send_rank(slipstream_share_t* share, uint64_t now,
                                            uint64_t sent, uint64_t last) {

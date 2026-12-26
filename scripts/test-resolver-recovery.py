@@ -12,6 +12,7 @@ from pathlib import Path
 class Route(asyncio.DatagramProtocol):
     server = ('127.0.0.80', 18553)
     limit = None
+    drop_short = False
     dropped = 0
 
     def connection_made(self, transport):
@@ -23,7 +24,7 @@ class Route(asyncio.DatagramProtocol):
         else:
             self.client = peer
             dest = self.server
-            if self.limit and len(data) > self.limit:
+            if (self.limit and len(data) > self.limit) or (self.drop_short and len(data) < 180):
                 self.dropped += 1
                 return
         asyncio.get_running_loop().call_later(.018, self.forward, data, dest)
@@ -115,6 +116,16 @@ async def test(server, client, work):
                 assert await asyncio.wait_for(reader.readexactly(size), 12) == payload
             await check(128)
             await asyncio.sleep(1.05)
+            # A few lost small requests/PTOs should not reduce the size of
+            # later uploads. Hold the same socket, then let retries through.
+            route.drop_short = True
+            asyncio.get_running_loop().call_later(4.4, setattr, route, 'drop_short', False)
+            await check(1)
+            assert route.dropped > 0 and 'Client resolver MTU reduced:' not in log.read_text()
+            route.drop_short = False
+            route.dropped = 0
+            await check(1200)
+            await asyncio.sleep(1.05)
             # Apply the limit only to requests, never to the handshake or replies.
             route.limit = 245
             await check(32768)
@@ -134,7 +145,7 @@ async def test(server, client, work):
                 await stop(process)
         await asyncio.wait_for(target.wait_closed(), 4)
     assert all(p.returncode == 0 for p in processes)
-    print('PASS: early busy, network change during search, 32 KiB echo on the same stream after MTU reduction')
+    print('PASS: early busy, network change, short query loss, 32 KiB echo on the same stream after MTU reduction')
 
 
 if __name__ == '__main__':

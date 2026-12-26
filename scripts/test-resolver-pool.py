@@ -84,6 +84,7 @@ async def check_client(binary, work, case, available):
                 assert 'verified=6 ' in log.read_text()
                 assert all(route.responses > 0 for route in routes[:6])
                 assert not any(route.responses for route in routes[6:])
+                before_cut = len(log.read_text())
                 for route in routes[:3]:
                     route.up = False
             data = f'echo:{case}:{seq}:'.encode() + b'x' * 180
@@ -97,6 +98,10 @@ async def check_client(binary, work, case, available):
         assert lines.count('SSTREAM searching') == 1, lines[-1000:]
         assert max(map(int, re.findall(r'verified=(\d+)', lines))) <= 6
         if case == 3:
+            # Native PTO recovery alone can occasionally finish this test.
+            # Require the in-session recheck to cover a route we actually cut.
+            checked = set(map(int, re.findall(r'SSTREAM recheck index=(\d+) ', lines[before_cut:])))
+            assert checked & {1, 2, 3}, lines[-1000:]
             assert any(r.responses for r in routes[6:]), 'pool did not refill'
         else:
             assert all(int(i) in available for i in re.findall(r'SSTREAM ready index=(\d+)', lines))

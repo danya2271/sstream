@@ -128,7 +128,7 @@ typedef struct {
     bool slow;
     slipstream_share_t share;
     uint64_t measured, last_delivered, last_received, up_rate, down_rate;
-    uint64_t last_lost;
+    slipstream_upload_sample_t upload;
     uint64_t probe_progress, probe_sequence, last_empty;
 } resolver_path_t;
 
@@ -193,6 +193,7 @@ typedef struct st_slipstream_client_ctx_t {
     uint64_t burst_until;
     uint64_t traffic_window;
     uint64_t traffic_bytes;
+    uint64_t upload_sample_at, upload_tx, upload_rx;
     uint64_t bulk_until, last_measure, measure_tx, measure_rx;
     slipstream_tier_t tier;
     unsigned direction, power_hint, pending_hint, network_changed;
@@ -1123,6 +1124,7 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->verified_count = ctx->available_count = 0;
     ctx->last_activity = ctx->burst_until = ctx->bulk_until = 0;
     ctx->traffic_window = ctx->traffic_bytes = 0;
+    ctx->upload_sample_at = 0;
     ctx->last_measure = ctx->direction = 0;
     ctx->tier = (slipstream_tier_t){0};
     ctx->path_budget = SLIPSTREAM_MAX_RESOLVER_PATHS;
@@ -1401,6 +1403,33 @@ static void fill_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     }
 }
 
+/* Sample between batches, without scheduling extra wakeups or speeding up
+ * the independent path-count trials. A new resolver needs its own baseline. */
+static void pace_upload(slipstream_client_ctx_t* ctx, uint64_t now) {
+    uint64_t dt = elapsed(now, ctx->upload_sample_at);
+    if (ctx->upload_sample_at && dt < SLIPSTREAM_UPLOAD_SAMPLE_US) return;
+    uint64_t tx = ctx->tx_bytes - ctx->upload_tx;
+    uint64_t rx = ctx->metrics_stream_data_bytes - ctx->upload_rx;
+    /* Only pace sustained uploads (5 kB/s) in the existing bulk tier.
+     * Do not interpret stale samples after idle or a handoff as demand. */
+    bool upload = ctx->upload_sample_at && now < ctx->bulk_until && tx > rx &&
+        dt <= 3 * SLIPSTREAM_UPLOAD_SAMPLE_US && tx >= dt * 5000 / 1000000;
+    ctx->upload_sample_at = now;
+    ctx->upload_tx = ctx->tx_bytes;
+    ctx->upload_rx = ctx->metrics_stream_data_bytes;
+    for (int pi = 0; pi < ctx->cnx->nb_paths; ++pi) {
+        picoquic_path_t* path = ctx->cnx->path[pi];
+        size_t i = slipstream_client_find_resolver_by_path_id(ctx, ctx->cnx, path->unique_path_id);
+        if (i == SIZE_MAX) continue;
+        resolver_path_t* sample = &ctx->resolvers[i].path;
+        bool eligible = sample->id == path->unique_path_id && path->challenge_verified &&
+            !path->path_is_standby && !path->path_is_demoted && !path->challenge_failed;
+        sample->share.upload_gap_us = slipstream_upload_interval(&sample->upload, now,
+            path->delivered, path->total_bytes_lost, path->send_mtu, sample->share.upload_gap_us,
+            upload && eligible);
+    }
+}
+
 /* Sample only steady intervals. ACKed bytes reflect upload delivery, while
  * received QUIC bytes estimate the return capacity of a resolver. */
 static void measure_delivery(slipstream_client_ctx_t* ctx, uint64_t now) {
@@ -1423,27 +1452,14 @@ static void measure_delivery(slipstream_client_ctx_t* ctx, uint64_t now) {
         size_t i = slipstream_client_find_resolver_by_path_id(ctx, ctx->cnx, path->unique_path_id);
         if (i == SIZE_MAX) continue;
         resolver_path_t* sample = &ctx->resolvers[i].path;
-        sample->share.upload_gap_us = 0;
         if (sample->measured && sample->id == path->unique_path_id && !path->path_is_standby &&
             path->delivered >= sample->last_delivered && path->received >= sample->last_received) {
             uint64_t up = (path->delivered - sample->last_delivered) * 1000000 / dt;
             uint64_t down = (path->received - sample->last_received) * 1000000 / dt;
-            if (ctx->direction == 1) {
-                sample->up_rate = (sample->up_rate * 2 + up) / 3;
-                uint64_t good = path->delivered - sample->last_delivered;
-                uint64_t lost = path->total_bytes_lost > sample->last_lost ?
-                    path->total_bytes_lost - sample->last_lost : 0;
-                /* At least eight packets of delivery and 20% loss. Space bulk
-                 * sends at 65% of the observed delivery interval, allowing
-                 * headroom to recover. Re-evaluate on every sample. */
-                if (path->send_mtu && good >= 8 * path->send_mtu && lost >= (good + 3) / 4) {
-                    sample->share.upload_gap_us = MIN(45000u, path->send_mtu * dt * 13 / (good * 20));
-                }
-            }
+            if (ctx->direction == 1) sample->up_rate = (sample->up_rate * 2 + up) / 3;
             if (ctx->direction == 2) sample->down_rate = (sample->down_rate * 2 + down) / 3;
         }
         sample->last_delivered = path->delivered;
-        sample->last_lost = path->total_bytes_lost;
         sample->last_received = path->received;
         sample->measured = now;
     }
@@ -1469,6 +1485,7 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
      * the existing health watchdog reconnect only if progress really stops. */
     ctx->next_probe = ctx->next_health = ctx->next_launch = ctx->next_selection = now;
     ctx->last_progress = now;
+    ctx->upload_sample_at = 0;
     ctx->last_measure = ctx->direction = 0;
     ctx->tier = (slipstream_tier_t){0};
     for (size_t i = 0; i < ctx->server_address_count; ++i) {
@@ -1477,6 +1494,7 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver->path.bad_windows = resolver->path.slow = 0;
         resolver->path.up_rate = resolver->path.down_rate = resolver->path.loss_permille = 0;
         resolver->path.measured = resolver->path.loss_since = 0;
+        resolver->path.upload = (slipstream_upload_sample_t){0};
         resolver->path.share.upload_gap_us = 0;
         resolver->path.probe_progress = resolver->path.last_empty = 0;
     }
@@ -1570,6 +1588,7 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
             ctx->next_health = now;
         }
     }
+    if (adaptive) pace_upload(ctx, now);
     recheck_silent_paths(ctx, now);
     if (now < ctx->next_health) return;
     if (adaptive) measure_delivery(ctx, now);

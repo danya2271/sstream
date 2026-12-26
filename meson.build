@@ -187,3 +187,9 @@ executable(
   link_args: link_args,
   build_by_default: true,
 )
+
+if not meson.is_cross_build()
+  upload_test = executable('test-upload-pacing', 'scripts/test-upload-pacing.c',
+    include_directories: include_directories('include'), build_by_default: false)
+  test('upload-pacing', upload_test)
+endif

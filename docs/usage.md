@@ -146,11 +146,19 @@ Sustained delivery suppresses reductions unless estimated loss reaches 90%.
 A retransmission timeout alone does not reset the limit to the default.
 
 Adaptive uses delivery weights for bulk uploads from 8 KiB/s, without
-lowering the threshold for path-count trials. During an upload, paths with
-at least eight MTUs of acknowledged data and at least 20% estimated loss
-get additional spacing of up to 45 ms based on their individual delivery
-rates. The interval is recalculated each sample and cleared on network
-change. QUIC still controls pacing, congestion windows and retransmissions.
+lowering the threshold for path-count trials. A separate upload control
+samples active paths between packet batches, at most once every 400 ms.
+It only operates in the bulk tier when upload exceeds download and reaches
+5 kB/s. It does not schedule extra wakeups for sampling.
+
+Each path needs at least four MTUs of acknowledged QUIC bytes, more than
+one MTU of lost bytes and at least 12.5% estimated loss before spacing is
+applied. New bulk sends are spaced at 85% of the observed delivery interval,
+smoothed with the previous sample and capped at 48 ms. Spacing decreases
+by 25% on a loss-free sample or 15% for lesser losses. Standby, stale
+samples, a change of direction or network reset the interval. QUIC still
+controls pacing, congestion windows and retransmissions. Check the sample
+and wakeup rules with `meson test -C build upload-pacing` on a native build.
 
 To check the Adaptive transitions, slow receivers in both directions and
 eight concurrent echo streams on one session, run:

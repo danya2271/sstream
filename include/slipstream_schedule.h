@@ -13,6 +13,36 @@ typedef struct {
     unsigned query_limit; /* Optional client-side resolver cap, independent of weight. */
 } slipstream_share_t;
 
+#define SLIPSTREAM_UPLOAD_SAMPLE_US 400000u
+
+typedef struct {
+    uint64_t at, delivered, lost;
+} slipstream_upload_sample_t;
+
+/* Estimate per-path spacing from QUIC delivery, not bytes read from TCP.
+ * Start only after several losses; a good interval relaxes the cap rather
+ * than removing it all at once and immediately overloading the path again. */
+static inline uint64_t slipstream_upload_interval(slipstream_upload_sample_t* sample,
+        uint64_t now, uint64_t delivered, uint64_t lost, uint64_t mtu,
+        uint64_t previous, bool upload) {
+    slipstream_upload_sample_t last = *sample;
+    *sample = (slipstream_upload_sample_t){ now, delivered, lost };
+    if (!upload || !mtu || !last.at || now <= last.at ||
+        now - last.at > 3 * SLIPSTREAM_UPLOAD_SAMPLE_US ||
+        delivered < last.delivered || lost < last.lost) return 0;
+
+    uint64_t good = delivered - last.delivered;
+    uint64_t missed = lost - last.lost;
+    if (good >= 4 * mtu && missed > mtu && missed >= (good + 6) / 7) {
+        /* At least 12.5% loss. Leave headroom for recovery and smooth
+         * the estimate to avoid reacting to every delayed ACK batch. */
+        uint64_t gap = mtu * (now - last.at) * 17 / (good * 20);
+        if (gap > 48000) gap = 48000;
+        return previous ? (previous + gap) / 2 : gap;
+    }
+    return previous * (missed ? 85 : 75) / 100;
+}
+
 /* Optional additional spacing for an Adaptive upload. A zero interval
  * leaves QUIC pacing unchanged. Never postpone an earlier wake-up. */
 static inline bool slipstream_upload_ready(const slipstream_share_t* share, uint64_t now,

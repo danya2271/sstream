@@ -9,11 +9,28 @@
 enum { SS_UPLOAD = 1, SS_DOWNLOAD = 2 };
 enum { SS_NORMAL, SS_INTERACTIVE, SS_BULK, SS_SUPPORT, SS_RESERVE };
 
+/* Only remember where the original bytes are in QUIC's pending queues.
+ * No packet/path pointers or additional payload copy survive a send. */
+#define SLIPSTREAM_SHORT_PARTS 3u
+#define SLIPSTREAM_SHORT_MAX 224u
+
+typedef struct {
+    uint64_t path, sequence, offset;
+    unsigned length, used;
+} slipstream_part_t;
+
+typedef struct {
+    uint64_t at, stream, start, end;
+    unsigned count;
+    slipstream_part_t parts[SLIPSTREAM_SHORT_PARTS];
+} slipstream_short_t;
+
 /* The sender calls this only for peers already authorized by the QUIC
  * scheduler (priority, pacing and congestion window). Use a short epoch so
  * a path returning from standby never has a large backlog to catch up on. */
 typedef struct {
     uint64_t epoch, origin, upload_gap_us;
+    slipstream_short_t* pending;
     unsigned weight, poll_weight, role;
     unsigned query_limit; /* Optional client-side resolver cap, independent of weight. */
 } slipstream_share_t;

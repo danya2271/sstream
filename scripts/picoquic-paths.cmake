@@ -132,8 +132,25 @@ function(slipstream_weighted_sender)
     message(FATAL_ERROR "Review the Slipstream upload wake-up for this picoquic revision")
   endif()
   string(REPLACE "${old}" "${new}" code "${code}")
+  # Only consider newly formatted stream frames. Do not copy previously
+  # repeated frames or create a separate transmission for a short request.
+  set(old [=[                bytes_next = picoquic_format_available_stream_frames(cnx, path_x, bytes_next, bytes_max, UINT64_MAX,
+                    &more_data_this_round, is_pure_ack, &stream_tried_and_failed, ret);]=])
+  set(new [=[                if (current_priority == 4 && cnx->client_mode && cnx->is_multipath_enabled)
+                    bytes_next = slipstream_short_repeat(cnx, path_x, current_time, bytes_next, bytes_max);
+                uint8_t* fresh = bytes_next;
+                bytes_next = picoquic_format_available_stream_frames(cnx, path_x, bytes_next, bytes_max, UINT64_MAX,
+                    &more_data_this_round, is_pure_ack, &stream_tried_and_failed, ret);
+                bytes_next = slipstream_short_finish(bytes_first, fresh, bytes_next, is_pure_ack);
+                if (*ret == 0 && current_priority <= 2 && cnx->client_mode && cnx->is_multipath_enabled && bytes_next > fresh)
+                    slipstream_short_note(cnx, path_x, current_time, fresh, bytes_next);]=])
+  string(FIND "${code}" "${old}" offset)
+  if(offset EQUAL -1)
+    message(FATAL_ERROR "Review the Slipstream stream scheduler")
+  endif()
+  string(REPLACE "${old}" "${new}" code "${code}")
   set(output "${CMAKE_CURRENT_BINARY_DIR}/slipstream-sender.c")
-  file(WRITE "${output}" "#include \"slipstream-internal.h\"\n#include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include/slipstream_schedule.h\"\n${code}")
+  file(WRITE "${output}" "#include \"slipstream-internal.h\"\n#include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include/slipstream_schedule.h\"\n#include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include/slipstream_short.h\"\n${code}")
   get_target_property(sources picoquic-core SOURCES)
   list(REMOVE_ITEM sources picoquic/sender.c)
   list(APPEND sources "${output}")

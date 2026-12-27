@@ -196,4 +196,8 @@ if not meson.is_cross_build()
     include_directories: include_directories('subprojects/picoquic/__CMake_build'),
     dependencies: slipstream_cli_deps, build_by_default: false)
   test('path-wake', wake_test)
+  short_test = executable('test-short-repeat', 'scripts/test-short-repeat.c',
+    include_directories: include_directories('include', 'subprojects/picoquic/__CMake_build'),
+    dependencies: slipstream_cli_deps, build_by_default: false)
+  test('short-repeat', short_test)
 endif

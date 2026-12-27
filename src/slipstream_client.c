@@ -172,6 +172,7 @@ typedef struct st_slipstream_client_ctx_t {
     uint64_t bulk_until, last_measure, measure_tx, measure_rx;
     uint64_t measure_queries, measure_replies;
     slipstream_tier_t up_tier, down_tier;
+    slipstream_short_t pending_short;
     unsigned tuning, slow_direction;
     unsigned direction, power_hint, pending_hint, network_changed;
     bool control;
@@ -1144,6 +1145,7 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->traffic_window = ctx->traffic_bytes = 0;
     ctx->upload_sample_at = 0;
     ctx->last_measure = ctx->direction = ctx->slow_direction = ctx->tuning = 0;
+    ctx->pending_short = (slipstream_short_t){0};
     ctx->up_tier = ctx->down_tier = (slipstream_tier_t){0};
     ctx->path_budget = SLIPSTREAM_LEGACY_PATHS;
     ctx->last_status = now;
@@ -1565,6 +1567,7 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
      * the existing health watchdog reconnect only if progress really stops. */
     ctx->next_probe = ctx->next_health = ctx->next_launch = ctx->next_selection = now;
     ctx->last_progress = now;
+    ctx->pending_short = (slipstream_short_t){0};
     ctx->upload_sample_at = 0;
     ctx->last_measure = ctx->direction = ctx->slow_direction = ctx->tuning = 0;
     ctx->up_tier = ctx->down_tier = (slipstream_tier_t){0};
@@ -1814,6 +1817,8 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         bool standby = !primary && !active_rank[rank];
         if (adaptive) {
             slipstream_share_t* share = &sample->share;
+            share->pending = !standby && now < ctx->bulk_until && cap >= 2 && count >= 2 ?
+                &ctx->pending_short : NULL;
             bool impaired_peer = sample->slow || sample->bad_windows >= SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS;
             if (standby) share->role = SS_RESERVE;
             else if (impaired_peer) share->role = SS_SUPPORT;

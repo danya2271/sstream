@@ -208,6 +208,16 @@ most once every 400 ms, from 5 kB/s even during downloads. A reduced pool
 also spaces bulk traffic using its observed aggregate response rate to avoid
 bursts from newly promoted reserves. Sampling schedules no extra wakeups.
 
+During an Adaptive multipath upload, a short interactive request can be
+lost behind bulk traffic. The client can repeat up to three contiguous
+STREAM fragments (224 bytes total per burst, at most one burst per 125 ms)
+on a different active path. It reads data from QUIC's pending queue only,
+16–110 ms after the burst starts. It keeps the original stream offsets and
+skips acknowledged ranges, retired packets and reset streams. A repeat is
+sent only alongside new bulk stream data, never on a dedicated timer or in
+a separate poll. It takes some payload space from that packet. Normal QUIC
+loss recovery stays active. No server update is required.
+
 The individual path control needs at least four MTUs of acknowledged QUIC
 bytes, more than one MTU of lost bytes and at least 12.5% estimated loss.
 New bulk sends are spaced at 85% of the observed delivery interval,
@@ -215,7 +225,7 @@ smoothed with the previous sample and capped at 48 ms. Spacing decreases
 by 25% on a loss-free sample or 15% for lesser losses. Standby, stale
 samples, cessation of uploads or a new network reset the interval. QUIC still
 controls pacing, congestion windows and retransmissions. Check the sample
-and wakeup rules with `meson test -C build upload-pacing path-wake` on a native build.
+and wakeup rules with `meson test -C build upload-pacing path-wake short-repeat` on a native build.
 
 To check the Adaptive transitions, slow receivers in both directions and
 eight concurrent echo streams on one session, run:

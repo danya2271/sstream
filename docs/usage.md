@@ -58,7 +58,8 @@ $ slipstream-client \
 
 Repeat `--resolver` to supply an ordered catalogue of same-family DNS endpoints.
 The client staggers QUIC handshakes (160 ms by default, shorter in Adaptive)
-with a combined budget of six paths and in-flight probes. A silent candidate
+with at most six handshakes in flight. Once connected, validated paths and
+probes share the current profile budget (up to twelve). A silent candidate
 gets 3 seconds, or 1.5 seconds during a large Adaptive search. A single
 candidate or a progressing handshake gets 10 seconds. Only a silent timeout
 can reduce the connection MTU. `SSTREAM handshake` reports early close or
@@ -77,7 +78,11 @@ qualify a route, confirm delivery or reset the connection watchdog.
 If all paths stall under load, a fresh connection is needed and applications
 must reconnect any streams already assigned to the old connection.
 
-New peers advertise path IDs 0–5. Older servers may only negotiate three paths.
+New peers advertise path IDs 0–11. Adaptive needs both peers updated for
+12 paths; a six-path client or server still limits the tunnel to six (three
+for older builds). Balanced and low-latency retain their six-path budget.
+The multipath ACK formatter prioritizes the oldest pending acknowledgement
+and skips unchanged ranges, so even a short DNS query can make progress.
 Battery saving races at most two initial candidates and keeps one active path.
 `SSTREAM searching` and `SSTREAM ready index=N rtt_ms=M verified=K total=T` on
 stderr distinguish local port startup from a confirmed tunnel. N is one-based
@@ -92,24 +97,43 @@ loss of three out of six working paths while retaining a single TCP stream:
 unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts/test-resolver-pool.py build/slipstream-server build/slipstream-client'
 ```
 
+For the 12-path duplex regression (18 local resolvers, short streams, a
+17-second idle interval, resumed traffic and three simultaneous failures):
+
+```sh
+unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts/test-duplex.py build/slipstream-server build/slipstream-client'
+```
+
+Pass `6` as the final argument when testing one previous-generation peer.
+
 ### Power profiles and diagnostics
 
 The client supports four power profiles:
 
 * `adaptive` (default) targets one active path when idle, up to three for
-  interactive traffic and up to six after 8 KiB in a one-second window.
+  interactive traffic and up to twelve after 8 KiB in a one-second window.
   The bulk tier lasts eight seconds after the last qualifying activity;
-  twelve seconds without activity returns to one path. Slow or lossy paths
-  can remain on standby. These are limits, not guaranteed path counts.
+  twelve seconds without activity (nine in low power) returns to one path.
+  Stale standby routes are revalidated when the budget grows. These are
+  limits, not guaranteed path counts. A larger pool helps when resolvers
+  have independent capacity, not when they share one bottleneck.
   The default keepalive is five seconds. A short 12 ms polling interval
-  after activity backs off on empty replies.
+  (35 ms in low power) follows recent activity, then backs off on empty
+  replies. In low power an idle ACK no longer triggers another immediate
+  poll. The idle backoff ceiling is 4.5 seconds; an idle, acknowledged
+  stream can wait two background keepalives (16 s), not a pending upload.
   During sustained transfers Adaptive measures delivered bytes separately
   for upload and download, shares eligible paths by goodput while retaining
   at least a quarter share for recovery, and may reduce the number of active
   paths for a minute when adding paths lowers throughput. Path selection
   never overrides QUIC pacing, congestion control or retransmission priority.
-  Small streams get higher priority than a stream that has already sent 32 KiB
-  in the last half second. These priorities are applied between packet batches.
+  Both endpoints lower the priority of a stream after a 16 KiB burst and
+  restore it after 500 ms of inactivity. One or two responsive paths prefer
+  short requests and retain headroom by reducing their bulk weights. Slow
+  or lossy paths receive support traffic, and sustained high loss can put
+  a secondary path in reserve for three seconds before another trial.
+  Linux servers check for ready upstream data again without blocking before
+  replying to the current DNS batch, and skip unchanged priority scans.
   On Android, screen off or battery saver raises idle backoff and extends the
   keepalive; charging lowers the idle backoff. Screen-on and network changes
   reset the idle state. A physical network handoff rechecks standby paths on
@@ -137,6 +161,16 @@ controller at launch; the client does not switch it during a session.
 `verified`, the primary path's loss in parts per thousand and query MTU in
 bytes, interval TCP payload counters (`tx`, `rx`, `elapsed_ms`) and a list
 of `index:rtt_ms:loss` samples. Indices refer to the current launch only.
+`rates` lists `index:role:upload_Bps:download_Bps:gap_us`. Rates are smoothed
+QUIC estimates, not application byte totals. Roles are I (interactive), B
+(bulk), S (support), R (reserve), N (non-Adaptive or not yet ranked).
+`direction` is a bit mask: 1 upload, 2 download, 3 concurrent. `queries`,
+`responses`, `empty`, `empty_permille`, `repeats` and `tx_per_query` cover
+the reporting interval. The last is TCP input per encoded DNS request,
+not confirmed delivery. `limit` reports the local policy (loss, standby,
+idle, paths, none), not an inferred provider limit. No resolver IPs are
+needed to correlate the per-launch indices.
+
 Loss is the QUIC estimate for the outgoing path: newly declared lost bytes
 as a fraction of lost plus acknowledged bytes, excluding checksum overhead.
 It is not a measurement of DNS packet loss or of the download direction.
@@ -148,15 +182,17 @@ A retransmission timeout alone does not reset the limit to the default.
 Adaptive uses delivery weights for bulk uploads from 8 KiB/s, without
 lowering the threshold for path-count trials. A separate upload control
 samples active paths between packet batches, at most once every 400 ms.
-It only operates in the bulk tier when upload exceeds download and reaches
-5 kB/s. It does not schedule extra wakeups for sampling.
+It operates in the bulk tier when upload reaches 5 kB/s, even while a
+faster download is running. Upload and download have separate delivery
+weights and path-count trials; the shared pool respects the larger demand.
+It does not schedule extra wakeups for sampling.
 
 Each path needs at least four MTUs of acknowledged QUIC bytes, more than
 one MTU of lost bytes and at least 12.5% estimated loss before spacing is
 applied. New bulk sends are spaced at 85% of the observed delivery interval,
 smoothed with the previous sample and capped at 48 ms. Spacing decreases
 by 25% on a loss-free sample or 15% for lesser losses. Standby, stale
-samples, a change of direction or network reset the interval. QUIC still
+samples, cessation of uploads or a new network reset the interval. QUIC still
 controls pacing, congestion windows and retransmissions. Check the sample
 and wakeup rules with `meson test -C build upload-pacing` on a native build.
 

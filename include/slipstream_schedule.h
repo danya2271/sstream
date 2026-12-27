@@ -3,13 +3,18 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "slipstream_limits.h"
+
+/* Roles are local scheduling hints, never sent on the wire. */
+enum { SS_UPLOAD = 1, SS_DOWNLOAD = 2 };
+enum { SS_NORMAL, SS_INTERACTIVE, SS_BULK, SS_SUPPORT, SS_RESERVE };
 
 /* The sender calls this only for peers already authorized by the QUIC
  * scheduler (priority, pacing and congestion window). Use a short epoch so
  * a path returning from standby never has a large backlog to catch up on. */
 typedef struct {
     uint64_t epoch, origin, upload_gap_us;
-    unsigned weight;
+    unsigned weight, poll_weight, role;
     unsigned query_limit; /* Optional client-side resolver cap, independent of weight. */
 } slipstream_share_t;
 
@@ -52,21 +57,29 @@ static inline bool slipstream_upload_ready(const slipstream_share_t* share, uint
     return false;
 }
 
-static inline uint64_t slipstream_send_rank(slipstream_share_t* share, uint64_t now,
-                                           uint64_t sent, uint64_t last) {
-    if (!share || !share->weight) return last;
-    if (share->epoch != now / 100000 || sent < share->origin) {
-        share->epoch = now / 100000;
-        share->origin = sent;
-    }
-    return (sent - share->origin) * 1024 / share->weight;
-}
-
 /* Use relative goodput, not absolute link rates. Keep at least a quarter
  * share for each eligible peer so a temporary slowdown can recover. */
 static inline unsigned slipstream_weight(uint64_t rate, uint64_t peak) {
     if (!peak || rate >= peak) return 100;
     return 25 + (unsigned)(75 * rate / peak);
+}
+
+/* Choose only among paths QUIC already admitted. Short requests get
+ * first use of responsive paths; bulk can borrow them, never pin streams. */
+static inline uint64_t slipstream_route_rank(slipstream_share_t* share, uint64_t now,
+        uint64_t sent, uint64_t last, bool interactive, bool poll) {
+    if (!share || !share->role) return last;
+    /* Break ties between responsive peers by least recent use. Avoid
+     * repeatedly choosing path[0] just because it comes first. */
+    if (interactive) return (last >> 1) | (share->role == SS_INTERACTIVE ? 0 : (UINT64_C(1) << 63));
+    unsigned weight = poll ? share->poll_weight : share->weight;
+    if (!weight) return last;
+    if (share->epoch != now / 100000 || sent < share->origin) {
+        share->epoch = now / 100000;
+        share->origin = sent;
+    }
+    uint64_t rank = (sent - share->origin) * 1024 / weight;
+    return rank + 1;
 }
 
 typedef struct {
@@ -79,7 +92,7 @@ typedef struct {
 static inline unsigned slipstream_tier(slipstream_tier_t* t, uint64_t now, unsigned n,
                                       unsigned direction, uint64_t rate) {
     if (!direction || n < 2 || t->direction != direction) {
-        *t = (slipstream_tier_t){ .direction = direction, .previous = rate, .cap = 6 };
+        *t = (slipstream_tier_t){ .direction = direction, .previous = rate, .cap = SLIPSTREAM_MAX_RESOLVER_PATHS };
     } else if (t->trial) {
         if (rate >= t->trial + t->trial / 20) {
             t->trial = 0;
@@ -92,11 +105,11 @@ static inline unsigned slipstream_tier(slipstream_tier_t* t, uint64_t now, unsig
             t->previous = rate;
         }
     } else if (now >= t->retry) {
-        if (t->cap < 6 && now >= t->hold_until) {
+        if (t->cap < SLIPSTREAM_MAX_RESOLVER_PATHS && now >= t->hold_until) {
             t->cap++;
             t->retry = now + 4000000;
             t->previous = rate;
-        } else if (t->cap >= 6 && rate < t->previous * 3 / 4) {
+        } else if (t->cap >= SLIPSTREAM_MAX_RESOLVER_PATHS && rate < t->previous * 3 / 4) {
             if (++t->declines >= 2 && n > 2) {
                 t->cap = n - 1;
                 t->trial = rate;

@@ -2,6 +2,71 @@
 # routes disappear together, the upstream loop checks the departing path
 # instead of its candidate replacement. Its sender requires a CID on path 0.
 # Build a corrected copy, never edit the checkout or the pinned submodule.
+# Only these four translation units in the pinned fork use the private
+# packet ACK array or path admission bound. Compile all four against the
+# same generated header. Leave the unrelated per-path CID default alone.
+function(slipstream_path_capacity)
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/picoquic/picoquic_internal.h" header)
+  string(FIND "${header}" "#define PICOQUIC_NB_PATH_TARGET 8" offset)
+  if(offset EQUAL -1)
+    message(FATAL_ERROR "Review the picoquic path and ACK table sizes")
+  endif()
+  string(REPLACE "#define PICOQUIC_NB_PATH_TARGET 8"
+    "#include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include/slipstream_limits.h\"\n#define PICOQUIC_NB_PATH_TARGET SLIPSTREAM_MAX_RESOLVER_PATHS"
+    header "${header}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/slipstream-internal.h" "${header}")
+  get_target_property(sources picoquic-core SOURCES)
+  foreach(unit packet frames)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/picoquic/${unit}.c" code)
+    if(unit STREQUAL "frames")
+      string(REPLACE "if (path_i > PICOQUIC_NB_PATH_TARGET)" "if (path_i >= PICOQUIC_NB_PATH_TARGET)" code "${code}")
+      # A DNS query may not fit ACKs for all paths. Repeating every old ACK
+      # from index zero leaves later ACKs pending forever. Start with the
+      # oldest outstanding path, skipping already reported ranges. Preserve
+      # the normal ACK-of-ACK refresh every 8 packets and deferred flags.
+      set(old [=[        for (int path_id = 0; path_id < cnx->nb_paths; path_id++) {
+            if (bytes != NULL) {
+                ack_ctx = &cnx->path[path_id]->ack_ctx;
+                bytes = picoquic_format_ack_frame_in_context]=])
+      set(new [=[        int first = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < cnx->nb_paths; i++) {
+            picoquic_ack_context_track_t* a = &cnx->path[i]->ack_ctx.act[is_opportunistic];
+            if (a->ack_needed && a->time_oldest_unack_packet_received < oldest) {
+                oldest = a->time_oldest_unack_packet_received;
+                first = i;
+            }
+        }
+        for (int n = 0; n < cnx->nb_paths; n++) {
+            int path_id = (first + n) % cnx->nb_paths;
+            if (bytes != NULL) {
+                ack_ctx = &cnx->path[path_id]->ack_ctx;
+                picoquic_ack_context_track_t* a = &ack_ctx->act[is_opportunistic];
+                uint64_t largest = picoquic_sack_list_last(&ack_ctx->sack_list);
+                if (!a->ack_needed && !a->ack_after_fin &&
+                    (largest == UINT64_MAX || largest < a->highest_ack_sent + 8)) continue;
+                if (bytes_max - bytes < 24) {
+                    ack_still_needed |= a->ack_needed;
+                    ack_after_fin |= a->ack_after_fin;
+                    if (a->ack_needed) *more_data = 1;
+                    continue;
+                }
+                bytes = picoquic_format_ack_frame_in_context]=])
+      string(FIND "${code}" "${old}" offset)
+      if(offset EQUAL -1)
+        message(FATAL_ERROR "Review the multipath ACK formatter")
+      endif()
+      string(REPLACE "${old}" "${new}" code "${code}")
+    endif()
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/slipstream-${unit}.c")
+    file(WRITE "${output}" "#include \"slipstream-internal.h\"\n${code}")
+    list(REMOVE_ITEM sources "picoquic/${unit}.c")
+    list(APPEND sources "${output}")
+  endforeach()
+  set_property(TARGET picoquic-core PROPERTY SOURCES "${sources}")
+endfunction()
+cmake_language(DEFER CALL slipstream_path_capacity)
+
 function(slipstream_path_fix)
   set(source "${CMAKE_CURRENT_SOURCE_DIR}/picoquic/quicctx.c")
   set(output "${CMAKE_CURRENT_BINARY_DIR}/slipstream-quicctx.c")
@@ -13,7 +78,8 @@ function(slipstream_path_fix)
     message(FATAL_ERROR "Review the Slipstream path promotion fix for this picoquic revision")
   endif()
   string(REPLACE "${old}" "${new}" code "${code}")
-  file(WRITE "${output}" "${code}")
+  string(REPLACE "tp->active_connection_id_limit = PICOQUIC_NB_PATH_TARGET;" "tp->active_connection_id_limit = 8;" code "${code}")
+  file(WRITE "${output}" "#include \"slipstream-internal.h\"\n${code}")
   get_target_property(sources picoquic-core SOURCES)
   list(REMOVE_ITEM sources picoquic/quicctx.c)
   list(APPEND sources "${output}")
@@ -25,7 +91,7 @@ cmake_language(DEFER CALL slipstream_path_fix)
 function(slipstream_weighted_sender)
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/picoquic/sender.c" code)
   set(old "if (cnx->path[i]->last_sent_time < last_sent_cwin) {\n                                last_sent_cwin = cnx->path[i]->last_sent_time;")
-  set(new "uint64_t rank = slipstream_send_rank(cnx->path[i]->app_path_ctx, current_time, cnx->path[i]->bytes_sent, cnx->path[i]->last_sent_time);\n                            if (rank < last_sent_cwin) {\n                                last_sent_cwin = rank;")
+  set(new "uint64_t rank = slipstream_route_rank(cnx->path[i]->app_path_ctx, current_time, cnx->path[i]->bytes_sent, cnx->path[i]->last_sent_time, next_stream != NULL && next_stream->stream_priority <= 2, next_stream == NULL);\n                            if (rank < last_sent_cwin) {\n                                last_sent_cwin = rank;")
   string(FIND "${code}" "${old}" offset)
   if(offset EQUAL -1)
     message(FATAL_ERROR "Review the Slipstream data path scheduler for this picoquic revision")
@@ -55,7 +121,7 @@ function(slipstream_weighted_sender)
   endif()
   string(REPLACE "${old}" "${new}" code "${code}")
   set(output "${CMAKE_CURRENT_BINARY_DIR}/slipstream-sender.c")
-  file(WRITE "${output}" "#include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include/slipstream_schedule.h\"\n${code}")
+  file(WRITE "${output}" "#include \"slipstream-internal.h\"\n#include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include/slipstream_schedule.h\"\n${code}")
   get_target_property(sources picoquic-core SOURCES)
   list(REMOVE_ITEM sources picoquic/sender.c)
   list(APPEND sources "${output}")

@@ -33,5 +33,28 @@ int main(void) {
     wake = UINT64_MAX;
     CHECK(!slipstream_upload_ready(&share, 2000, 1000, &wake) && wake == 11000);
     CHECK(slipstream_upload_ready(&share, 11000, 1000, &wake));
+    /* The interactive route wins short requests. Sending and polling use
+     * different weights, but never override QUIC path eligibility. */
+    slipstream_share_t quick = { .role = SS_INTERACTIVE, .weight = 50, .poll_weight = 50 };
+    slipstream_share_t bulk = { .role = SS_BULK, .weight = 100, .poll_weight = 25 };
+    CHECK(slipstream_route_rank(&quick, dt, 0, 7, true, false) <
+          slipstream_route_rank(&quick, dt, 0, 19, true, false));
+    CHECK(slipstream_route_rank(&quick, dt, 0, 19, true, false) <
+          slipstream_route_rank(&bulk, dt, 0, 7, true, false));
+    CHECK(slipstream_route_rank(NULL, dt, 0, 7, true, false) == 7);
+    /* Both paths must start the weighted epoch at the same byte count.
+     * Interactive ranks only compare role and time, not byte counters. */
+    CHECK(slipstream_route_rank(&quick, dt, 0, 7, false, false) == 1);
+    CHECK(slipstream_route_rank(&bulk, dt, 0, 7, false, false) == 1);
+    CHECK(slipstream_route_rank(&bulk, dt, 100, 7, false, false) <
+          slipstream_route_rank(&quick, dt, 100, 7, false, false));
+    CHECK(slipstream_route_rank(&bulk, dt, 100, 7, false, true) >
+          slipstream_route_rank(&quick, dt, 100, 7, false, true));
+    slipstream_tier_t up = {0}, down = {0};
+    CHECK(slipstream_tier(&up, dt, 12, SS_UPLOAD, 100000) == 12);
+    CHECK(slipstream_tier(&down, dt, 12, SS_DOWNLOAD, 100000) == 12);
+    CHECK(slipstream_tier(&up, dt * 2, 12, SS_UPLOAD, 50000) == 12);
+    CHECK(slipstream_tier(&up, dt * 3, 12, SS_UPLOAD, 50000) == 11);
+    CHECK(down.cap == 12 && !down.trial);
     return 0;
 }

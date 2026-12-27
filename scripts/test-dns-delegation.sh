@@ -94,6 +94,11 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout key -out cert \
     -subj '/CN=a.example.net' 2>/dev/null
 "${node[@]}" python3 -m http.server 18888 --bind 127.0.0.1 --directory public >http.log 2>&1 &
 
+# DNS can be ready before the upstream Python process under parallel load.
+# Verify the fixture separately, retaining the actual tunnel timeout below.
+"${node[@]}" curl --max-time 2 --retry 4 --retry-connrefused --retry-max-time 8 \
+    --noproxy '*' -sfS http://127.0.0.1:18888/probe | cmp public/probe -
+
 for ((i = 0; i < 20; i++)); do
     resolved=$(dig @127.0.0.2 ns-tunnel.example.net A +short +tries=1 +time=1) || continue
     [[ "$resolved" == 192.0.2.2 ]] && break

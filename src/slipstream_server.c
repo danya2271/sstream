@@ -153,14 +153,16 @@ typedef struct st_slipstream_server_ctx_t {
     slipstream_server_stream_ctx_t* first_stream;
     int epoll_fd;
     bool udp_registered;
-    uint64_t sweep_deadline;
+    uint64_t sweep_deadline, priority_deadline;
+    bool upstream_written;
+    struct st_slipstream_server_ctx_t* root;
     struct sockaddr_storage upstream_addr;
     uint8_t energy_policy[sizeof(SLIPSTREAM_ENERGY_POLICY_CONTROL) - 1 + 1 + 4];
     size_t energy_policy_length;
     bool energy_policy_received;
     bool adaptive;
     size_t response_limit;
-    response_path_t responses[PICOQUIC_NB_PATH_TARGET];
+    response_path_t responses[SLIPSTREAM_MAX_RESOLVER_PATHS];
     struct st_slipstream_server_ctx_t* prev_ctx;
     struct st_slipstream_server_ctx_t* next_ctx;
 } slipstream_server_ctx_t;
@@ -510,7 +512,7 @@ static void upstream_ready(slipstream_server_stream_ctx_t* stream, bool readable
 
 /* Called between packet batches. There is only one loop and one owner for
  * each fd. No queued pointers outlive the batch or cross threads. */
-static int wait_upstream(slipstream_server_ctx_t* root, int udp) {
+static int wait_upstream(slipstream_server_ctx_t* root, int udp, int timeout_ms) {
 #ifdef __linux__
     if (!root->udp_registered) {
         struct epoll_event event = { .events = EPOLLIN, .data.ptr = NULL };
@@ -518,7 +520,7 @@ static int wait_upstream(slipstream_server_ctx_t* root, int udp) {
         root->udp_registered = true;
     }
     struct epoll_event events[64];
-    int count = epoll_wait(root->epoll_fd, events, 64, 1000);
+    int count = epoll_wait(root->epoll_fd, events, 64, timeout_ms);
     if (count < 0) return errno == EINTR ? 0 : -1;
     for (int i = 0; i < count; ++i) {
         if (events[i].data.ptr) upstream_ready(events[i].data.ptr,
@@ -541,7 +543,7 @@ static int wait_upstream(slipstream_server_ctx_t* root, int udp) {
             fds[i++] = (struct pollfd){ .fd = s->fd, .events = s->events };
         }
     }
-    int ready = poll(fds, count, 1000);
+    int ready = poll(fds, count, timeout_ms);
     int failed = ready < 0 && errno != EINTR;
     if (ready > 0) for (i = 1; i < count; ++i) {
         if (fds[i].revents) upstream_ready(streams[i], (fds[i].revents & (POLLIN|POLLERR|POLLHUP)) != 0);
@@ -574,7 +576,7 @@ static void update_response_limits(slipstream_server_ctx_t* server) {
         picoquic_path_t* path = cnx->path[pi];
         if (!path->challenge_verified || path->path_is_demoted) continue;
         response_path_t* window = NULL;
-        for (size_t i = 0; i < PICOQUIC_NB_PATH_TARGET; ++i) {
+        for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
             response_path_t* candidate = &server->responses[i];
             if (candidate->initialized && candidate->id == path->unique_path_id) {
                 window = candidate;
@@ -627,10 +629,12 @@ static void update_response_limits(slipstream_server_ctx_t* server) {
 
 static void apply_stream_priorities(slipstream_server_ctx_t* root, uint64_t now) {
     for (slipstream_server_ctx_t* c = root->next_ctx; c; c = c->next_ctx) {
-        if (!c->adaptive) continue;
+        if (!c->adaptive || now < c->priority_deadline) continue;
+        c->priority_deadline = UINT64_MAX;
         for (slipstream_server_stream_ctx_t* s = c->first_stream; s; s = s->next_stream) {
-            if (s->last_send && now > s->last_send + 500000) s->burst_bytes = 0;
-            uint8_t wanted = s->burst_bytes >= 32768 ? 4 : 2;
+            if (s->last_send && now >= s->last_send + 500000) s->burst_bytes = 0;
+            uint8_t wanted = s->burst_bytes >= 16384 ? 4 : 2;
+            if (wanted == 4) c->priority_deadline = MIN(c->priority_deadline, s->last_send + 500000);
             if (wanted != s->priority && picoquic_set_stream_priority(c->cnx, s->stream_id, wanted) == 0)
                 s->priority = wanted;
         }
@@ -640,6 +644,17 @@ static void apply_stream_priorities(slipstream_server_ctx_t* root, uint64_t now)
 int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum cb_mode,
                                    void* callback_ctx, void* callback_arg) {
     slipstream_server_ctx_t* default_ctx = callback_ctx;
+    if (cb_mode == picoquic_packet_loop_after_receive) {
+#ifdef __linux__
+        /* Data forwarded during this DNS batch can already have an answer.
+         * Drain ready TCP events without waiting for another DNS round trip. */
+        if (default_ctx->upstream_written) {
+            default_ctx->upstream_written = false;
+            return wait_upstream(default_ctx, ((picoquic_socket_ctx_t*)callback_arg)->fd, 0);
+        }
+#endif
+        return 0;
+    }
     if (cb_mode == picoquic_packet_loop_before_select) {
         if (should_shutdown) return -1;
         apply_stream_priorities(default_ctx, picoquic_current_time());
@@ -667,7 +682,7 @@ int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
                 }
             }
         }
-        if (wait_upstream(default_ctx, ((picoquic_socket_ctx_t*)callback_arg)->fd) != 0) {
+        if (wait_upstream(default_ctx, ((picoquic_socket_ctx_t*)callback_arg)->fd, 1000) != 0) {
             perror("SStream I/O wait");
             return -1;
         }
@@ -692,6 +707,7 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
         slipstream_server_ctx_t* d_ctx = picoquic_get_default_callback_context(picoquic_get_quic_ctx(cnx));
         *server_ctx = *d_ctx;
         server_ctx->cnx = cnx;
+        server_ctx->root = d_ctx;
         picoquic_set_callback(cnx, slipstream_server_callback, server_ctx);
         if (d_ctx->next_ctx != NULL) d_ctx->next_ctx->prev_ctx = server_ctx;
         server_ctx->next_ctx = d_ctx->next_ctx;
@@ -739,6 +755,7 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
         }
         if (fin_or_event == picoquic_callback_stream_fin) stream_ctx->out.fin = true;
         if (forward_upstream(stream_ctx, bytes, length)) abort_upstream(stream_ctx, "TCP queue or send failure");
+        else if (length && !stream_ctx->out.pending) server_ctx->root->upstream_written = true;
         break;
     case picoquic_callback_stop_sending:
     case picoquic_callback_stream_reset:
@@ -776,7 +793,10 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
                 uint64_t now = picoquic_current_time();
                 if (now > stream_ctx->last_send + 500000) stream_ctx->burst_bytes = 0;
                 stream_ctx->last_send = now;
-                if (stream_ctx->burst_bytes < 32768) stream_ctx->burst_bytes += (size_t)n;
+                if (stream_ctx->burst_bytes < 16384) {
+                    stream_ctx->burst_bytes += (size_t)n;
+                    if (stream_ctx->burst_bytes >= 16384) server_ctx->priority_deadline = 0;
+                }
             }
         } else if (n == 0) {
             (void)picoquic_provide_stream_data_buffer(bytes, 0, 1, 0);
@@ -879,6 +899,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     if (quic == NULL) return -1;
 
     quic->default_tp.initial_max_stream_data_bidi_remote = STREAM_WINDOW;
+    quic->default_tp.active_connection_id_limit = SLIPSTREAM_CIDS_PER_PATH;
     quic->default_tp.initial_max_path_id = SLIPSTREAM_MAX_RESOLVER_PATHS - 1;
     picoquic_set_cookie_mode(quic, 0);
     picoquic_set_default_priority(quic, 2);

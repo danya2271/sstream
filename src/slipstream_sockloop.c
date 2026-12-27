@@ -215,6 +215,8 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
             }
         }
 
+        if (!param->is_client && nb_packet_received && loop_callback &&
+            loop_callback(quic, picoquic_packet_loop_after_receive, loop_callback_ctx, s_ctx) < 0) return -1;
         const uint64_t loop_time = picoquic_current_time();
         size_t nb_slots_read = 0;
         const size_t max_slots = param->is_client ? PICOQUIC_PACKET_LOOP_SEND_MAX : nb_slots_written;
@@ -320,6 +322,12 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
         if (!param->is_client || nb_packet_received == 0) {
             continue;
         }
+
+        /* QUIC has already sent any due control or data frames above. Let
+         * the client suppress only the optional immediate follow-up polls. */
+        if (loop_callback && loop_callback(quic, picoquic_packet_loop_after_receive,
+                loop_callback_ctx, &nb_packet_received) < 0) return -1;
+        if (nb_packet_received == 0) continue;
 
         nb_slots_read = 0;
         while (nb_slots_read < nb_slots_written) {

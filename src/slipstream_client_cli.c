@@ -181,11 +181,10 @@ int main(int argc, char** argv) {
     bool ipv6 = false;
     for (size_t i = 0; i < resolver_count; i++) {
         char host[NI_MAXHOST];
-        char formatted[NI_MAXHOST + NI_MAXSERV + 8];
         int port = 53;
         const char* error = NULL;
         if (!slipstream_cli_parse_endpoint(resolvers[i], 53, host, sizeof(host), &port, &error)) {
-            fprintf(stderr, "Invalid resolver address '%s': %s\n", resolvers[i], error);
+            fprintf(stderr, "Invalid resolver index=%zu: %s\n", i + 1, error);
             free(addresses);
             free(resolvers);
             return 1;
@@ -193,7 +192,7 @@ int main(int argc, char** argv) {
 
         int is_name = 0;
         if (picoquic_get_server_address(host, port, &addresses[i].server_address, &is_name) != 0) {
-            fprintf(stderr, "Cannot resolve resolver address '%s' port %d\n", host, port);
+            fprintf(stderr, "Cannot resolve resolver index=%zu port %d\n", i + 1, port);
             free(addresses);
             free(resolvers);
             return 1;
@@ -203,14 +202,11 @@ int main(int argc, char** argv) {
         } else if (addresses[i].server_address.ss_family == AF_INET6) {
             ipv6 = true;
         } else {
-            fprintf(stderr, "Resolver address has unsupported address family: %s\n", resolvers[i]);
+            fprintf(stderr, "Resolver index=%zu has unsupported address family\n", i + 1);
             free(addresses);
             free(resolvers);
             return 1;
         }
-        fprintf(stderr, "Client resolver: %s -> %s\n", resolvers[i],
-                slipstream_cli_format_sockaddr(&addresses[i].server_address,
-                                               formatted, sizeof(formatted)));
     }
 
     free(resolvers);

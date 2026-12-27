@@ -111,7 +111,8 @@ Pass `6` as the final argument when testing one previous-generation peer.
 The client supports four power profiles:
 
 * `adaptive` (default) targets one active path when idle, up to three for
-  interactive traffic and up to twelve after 8 KiB in a one-second window.
+  interactive traffic and up to twelve after 8 KiB in a one-second window
+  or two consecutive samples of at least 4 KiB/s in the same direction.
   The bulk tier lasts eight seconds after the last qualifying activity;
   twelve seconds without activity (nine in low power) returns to one path.
   Stale standby routes are revalidated when the budget grows. These are
@@ -124,8 +125,8 @@ The client supports four power profiles:
   stream can wait two background keepalives (16 s), not a pending upload.
   During sustained transfers Adaptive measures delivered bytes separately
   for upload and download, shares eligible paths by goodput while retaining
-  at least a quarter share for recovery, and may reduce the number of active
-  paths for a minute when adding paths lowers throughput. Path selection
+  at least a quarter share for recovery, and can briefly try a smaller
+  pool when adding paths does not improve delivery. Path selection
   never overrides QUIC pacing, congestion control or retransmission priority.
   Both endpoints lower the priority of a stream after a 16 KiB burst and
   restore it after 500 ms of inactivity. One or two responsive paths prefer
@@ -179,22 +180,42 @@ MTU-loss evidence and a mean lost packet size of at least 90% of the limit.
 Sustained delivery suppresses reductions unless estimated loss reaches 90%.
 A retransmission timeout alone does not reset the limit to the default.
 
-Adaptive uses delivery weights for bulk uploads from 8 KiB/s, without
-lowering the threshold for path-count trials. A separate upload control
-samples active paths between packet batches, at most once every 400 ms.
-It operates in the bulk tier when upload reaches 5 kB/s, even while a
-faster download is running. Upload and download have separate delivery
-weights and path-count trials; the shared pool respects the larger demand.
-It does not schedule extra wakeups for sampling.
+Adaptive compares single-direction bulk windows above a dynamic threshold
+(one third of the previous rate, bounded to 4–32 KiB/s). Stable DNS reply
+rates and persistent query deficits can trigger a smaller-pool trial. The
+first interval settles outstanding queries. The next two compare TCP bytes/s,
+replies/s, bytes/query, estimated missing replies and mean path RTT. Reject
+trials with a throughput drop greater than 6%, a large RTT increase, or no
+measurable gain. Reopen after at most 30 seconds of a confirmed reduction,
+earlier on changed conditions. Duplex traffic uses independent delivery
+weights without either single-direction cap or trial. These estimates do not
+prove that an operator imposes a particular limit.
 
-Each path needs at least four MTUs of acknowledged QUIC bytes, more than
-one MTU of lost bytes and at least 12.5% estimated loss before spacing is
-applied. New bulk sends are spaced at 85% of the observed delivery interval,
+An optional `tuned=kind:bytes_per_second:bytes_per_query` field in `SSTREAM
+stats` describes an observed single-direction result: `shared` for a useful
+reduction, `scaling` for growth with more paths and `open` for an unrestricted
+local pool without evidence of a shared bottleneck. Android caches each
+direction separately for up to 24 hours after session validation, scoped to
+physical provider DNS, transport and server. Explicit resolver lists bypass
+history. Previously active candidates can be preferred but never add a new
+address to the catalog. Only a shared result can supply a temporary launch
+hint (`SSTREAM_UP_HINT` or `SSTREAM_DOWN_HINT`, `count:bytes_per_second`).
+The hint is rechecked after about 3.5 seconds of qualifying traffic. Network
+changes and reconnects clear the in-process estimates. No wire changes.
+
+A separate upload control samples active paths between packet batches, at
+most once every 400 ms, from 5 kB/s even during downloads. A reduced pool
+also spaces bulk traffic using its observed aggregate response rate to avoid
+bursts from newly promoted reserves. Sampling schedules no extra wakeups.
+
+The individual path control needs at least four MTUs of acknowledged QUIC
+bytes, more than one MTU of lost bytes and at least 12.5% estimated loss.
+New bulk sends are spaced at 85% of the observed delivery interval,
 smoothed with the previous sample and capped at 48 ms. Spacing decreases
 by 25% on a loss-free sample or 15% for lesser losses. Standby, stale
 samples, cessation of uploads or a new network reset the interval. QUIC still
 controls pacing, congestion windows and retransmissions. Check the sample
-and wakeup rules with `meson test -C build upload-pacing` on a native build.
+and wakeup rules with `meson test -C build upload-pacing path-wake` on a native build.
 
 To check the Adaptive transitions, slow receivers in both directions and
 eight concurrent echo streams on one session, run:

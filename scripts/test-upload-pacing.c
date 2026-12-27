@@ -1,6 +1,7 @@
 /* Deterministic checks for per-path upload pacing (microseconds). */
 #include <stdio.h>
 #include "slipstream_schedule.h"
+#include "slipstream_tier.h"
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
@@ -50,11 +51,48 @@ int main(void) {
           slipstream_route_rank(&quick, dt, 100, 7, false, false));
     CHECK(slipstream_route_rank(&bulk, dt, 100, 7, false, true) >
           slipstream_route_rank(&quick, dt, 100, 7, false, true));
+    /* Below the old 32 KiB threshold: comparable reply rates, sustained
+     * pressure and no corresponding payload gain from doubling the pool. */
+    const uint64_t sec = 1000000;
     slipstream_tier_t up = {0}, down = {0};
-    CHECK(slipstream_tier(&up, dt, 12, SS_UPLOAD, 100000) == 12);
-    CHECK(slipstream_tier(&down, dt, 12, SS_DOWNLOAD, 100000) == 12);
-    CHECK(slipstream_tier(&up, dt * 2, 12, SS_UPLOAD, 50000) == 12);
-    CHECK(slipstream_tier(&up, dt * 3, 12, SS_UPLOAD, 50000) == 11);
-    CHECK(down.cap == 12 && !down.trial);
+    slipstream_window_t small = { 12000, 125, 60, 150000, 300, 6 };
+    slipstream_window_t large = { 12100, 124, 52, 200000, 365, 12 };
+    slipstream_window_t better = { 12200, 125, 79, 160000, 125, 6 };
+    CHECK(slipstream_threshold(&up) == 4096);
+    CHECK(slipstream_tier(&up, sec, small, 12, true) == SS_UNDECIDED);
+    CHECK(slipstream_tier(&up, 2 * sec, large, 12, true) == SS_UNDECIDED && !up.cap);
+    CHECK(slipstream_tier(&up, 3 * sec, large, 12, true) == SS_UNDECIDED && up.cap == 6);
+    CHECK(!down.cap && !down.baseline.paths);
+    slipstream_tier_t trial = up;
+    CHECK(slipstream_tier(&up, 4 * sec, small, 12, true) == SS_UNDECIDED);
+    CHECK(slipstream_tier(&up, 5 * sec, better, 12, true) == SS_UNDECIDED);
+    CHECK(slipstream_tier(&up, 6 * sec, better, 12, true) == SS_SHARED && up.cap == 6);
+    CHECK(slipstream_tier(&up, 37 * sec, better, 12, true) == SS_UNDECIDED && !up.cap);
+    /* Lower loss alone is insufficient if throughput falls or latency jumps. */
+    slipstream_window_t worse = better;
+    worse.rate = 8500;
+    CHECK(slipstream_tier(&trial, 4 * sec, small, 12, true) == SS_UNDECIDED);
+    CHECK(slipstream_tier(&trial, 5 * sec, worse, 12, true) == SS_UNDECIDED);
+    CHECK(slipstream_tier(&trial, 6 * sec, worse, 12, true) == SS_UNDECIDED && !trial.cap);
+    worse = better;
+    worse.rtt = 350000;
+    CHECK(!slipstream_worth_keeping(large, worse));
+    worse = better;
+    worse.qloss = 600;
+    CHECK(!slipstream_worth_keeping(large, worse));
+    /* Independent capacity, including when a warm start is stale. */
+    slipstream_window_t fast = { 220000, 475, 355, 150000, 140, 12 };
+    CHECK(slipstream_tier(&down, sec, small, 12, true) == SS_UNDECIDED);
+    CHECK(slipstream_tier(&down, 2 * sec, fast, 12, true) == SS_UNDECIDED);
+    CHECK(slipstream_threshold(&down) == 32768);
+    CHECK(slipstream_tier(&down, 3 * sec, fast, 12, true) == SS_SCALING && !down.cap);
+    slipstream_seed(&down, 13, 12000);
+    CHECK(!down.cap);
+    slipstream_seed(&down, 6, 12000);
+    CHECK(down.cap == 6);
+    CHECK(slipstream_tier(&down, 4 * sec, small, 12, false) == SS_UNDECIDED && down.cap == 6);
+    CHECK(slipstream_tier(&down, 5 * sec, fast, 12, true) == SS_UNDECIDED && !down.cap);
+    slipstream_seed(&down, 6, 12000);
+    CHECK(slipstream_tier(&down, 6 * sec, small, 6, true) == SS_UNDECIDED && !down.cap);
     return 0;
 }

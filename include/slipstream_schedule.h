@@ -81,46 +81,4 @@ static inline uint64_t slipstream_route_rank(slipstream_share_t* share, uint64_t
     uint64_t rank = (sent - share->origin) * 1024 / weight;
     return rank + 1;
 }
-
-typedef struct {
-    uint64_t previous, trial, trial_until, retry, hold_until;
-    unsigned cap, declines, direction;
-} slipstream_tier_t;
-
-/* Compare adjacent saturated intervals in the same direction. Test one
- * fewer path after sustained degradation, and undo unhelpful reductions. */
-static inline unsigned slipstream_tier(slipstream_tier_t* t, uint64_t now, unsigned n,
-                                      unsigned direction, uint64_t rate) {
-    if (!direction || n < 2 || t->direction != direction) {
-        *t = (slipstream_tier_t){ .direction = direction, .previous = rate, .cap = SLIPSTREAM_MAX_RESOLVER_PATHS };
-    } else if (t->trial) {
-        if (rate >= t->trial + t->trial / 20) {
-            t->trial = 0;
-            t->retry = t->hold_until = now + 60000000;
-            t->previous = rate;
-        } else if (now >= t->trial_until) {
-            t->cap++;
-            t->trial = 0;
-            t->retry = t->hold_until = now + 60000000;
-            t->previous = rate;
-        }
-    } else if (now >= t->retry) {
-        if (t->cap < SLIPSTREAM_MAX_RESOLVER_PATHS && now >= t->hold_until) {
-            t->cap++;
-            t->retry = now + 4000000;
-            t->previous = rate;
-        } else if (t->cap >= SLIPSTREAM_MAX_RESOLVER_PATHS && rate < t->previous * 3 / 4) {
-            if (++t->declines >= 2 && n > 2) {
-                t->cap = n - 1;
-                t->trial = rate;
-                t->trial_until = now + 4000000;
-                t->declines = 0;
-            }
-        } else {
-            t->declines = 0;
-            t->previous = (t->previous + rate) / 2;
-        }
-    }
-    return t->cap;
-}
 #endif

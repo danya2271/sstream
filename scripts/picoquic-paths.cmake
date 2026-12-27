@@ -2,7 +2,7 @@
 # routes disappear together, the upstream loop checks the departing path
 # instead of its candidate replacement. Its sender requires a CID on path 0.
 # Build a corrected copy, never edit the checkout or the pinned submodule.
-# Only these four translation units in the pinned fork use the private
+# Four translation units in the pinned fork use the private
 # packet ACK array or path admission bound. Compile all four against the
 # same generated header. Leave the unrelated per-path CID default alone.
 function(slipstream_path_capacity)
@@ -16,9 +16,21 @@ function(slipstream_path_capacity)
     header "${header}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/slipstream-internal.h" "${header}")
   get_target_property(sources picoquic-core SOURCES)
-  foreach(unit packet frames)
+  foreach(unit packet frames loss_recovery)
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/picoquic/${unit}.c" code)
-    if(unit STREQUAL "frames")
+    if(unit STREQUAL "loss_recovery")
+      # An ACK trap is a sequence placeholder, not a transmitted packet.
+      # With a retransmission already selected on another path we only
+      # update this queue's timer. Match the regular dequeue loop: request
+      # an immediate pass for a pathless entry, without reading its RTT.
+      set(old "int is_probably_lost = picoquic_is_packet_probably_lost(cnx, old_p, current_time, &next_retransmit_time,")
+      set(new "int is_probably_lost = old_p->send_path == NULL || picoquic_is_packet_probably_lost(cnx, old_p, current_time, &next_retransmit_time,")
+      string(FIND "${code}" "${old}" offset)
+      if(offset EQUAL -1)
+        message(FATAL_ERROR "Review the multipath retransmit wake-up calculation")
+      endif()
+      string(REPLACE "${old}" "${new}" code "${code}")
+    elseif(unit STREQUAL "frames")
       string(REPLACE "if (path_i > PICOQUIC_NB_PATH_TARGET)" "if (path_i >= PICOQUIC_NB_PATH_TARGET)" code "${code}")
       # A DNS query may not fit ACKs for all paths. Repeating every old ACK
       # from index zero leaves later ACKs pending forever. Start with the

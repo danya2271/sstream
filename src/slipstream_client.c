@@ -39,6 +39,7 @@
 
 #include "slipstream_output.h"
 #include "slipstream_schedule.h"
+#include "slipstream_tier.h"
 #include <netinet/tcp.h>
 
 volatile sig_atomic_t should_shutdown = 0;
@@ -169,7 +170,9 @@ typedef struct st_slipstream_client_ctx_t {
     uint64_t traffic_bytes;
     uint64_t upload_sample_at, upload_tx;
     uint64_t bulk_until, last_measure, measure_tx, measure_rx;
+    uint64_t measure_queries, measure_replies;
     slipstream_tier_t up_tier, down_tier;
+    unsigned tuning, slow_direction;
     unsigned direction, power_hint, pending_hint, network_changed;
     bool control;
     uint64_t tx_bytes;
@@ -1090,7 +1093,7 @@ static void report_status(slipstream_client_ctx_t* ctx, uint64_t now) {
                 (unsigned long long)sample->up_rate, (unsigned long long)sample->down_rate,
                 (unsigned long long)sample->share.upload_gap_us);
     }
-    fprintf(stderr, " queries=%llu responses=%llu empty=%llu empty_permille=%llu repeats=%llu tx_per_query=%llu direction=%u limit=%s\n",
+    fprintf(stderr, " queries=%llu responses=%llu empty=%llu empty_permille=%llu repeats=%llu tx_per_query=%llu direction=%u limit=%s",
             (unsigned long long)queries, (unsigned long long)responses, (unsigned long long)empty,
             (unsigned long long)(responses ? empty * 1000 / responses : 0),
             (unsigned long long)elapsed(repeats, ctx->report_repeats),
@@ -1098,6 +1101,16 @@ static void report_status(slipstream_client_ctx_t* ctx, uint64_t now) {
             paced ? "loss" : ctx->path_budget == 1 ? "idle" :
             ctx->available_count < ctx->verified_count ? "standby" :
             ctx->verified_count < ctx->path_budget ? "paths" : "none");
+    if (ctx->tuning) {
+        const slipstream_window_t* result = ctx->direction == SS_UPLOAD ?
+            &ctx->up_tier.previous : &ctx->down_tier.previous;
+        if (result->paths == ctx->available_count)
+            fprintf(stderr, " tuned=%s:%llu:%llu", ctx->tuning == SS_SHARED ? "shared" :
+                ctx->tuning == SS_SCALING ? "scaling" : "open",
+                (unsigned long long)result->rate, (unsigned long long)result->efficiency);
+        ctx->tuning = 0;
+    }
+    fputc('\n', stderr);
     ctx->report_repeats = repeats;
     ctx->report_queries = ctx->metrics_dns_queries;
     ctx->report_responses = ctx->metrics_dns_responses;
@@ -1130,7 +1143,7 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->last_activity = ctx->burst_until = ctx->bulk_until = 0;
     ctx->traffic_window = ctx->traffic_bytes = 0;
     ctx->upload_sample_at = 0;
-    ctx->last_measure = ctx->direction = 0;
+    ctx->last_measure = ctx->direction = ctx->slow_direction = ctx->tuning = 0;
     ctx->up_tier = ctx->down_tier = (slipstream_tier_t){0};
     ctx->path_budget = SLIPSTREAM_LEGACY_PATHS;
     ctx->last_status = now;
@@ -1412,6 +1425,13 @@ static void fill_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     }
 }
 
+/* Prevent a newly promoted reserve with an empty delivery history from
+ * flooding a reduced pool. Allow headroom above the observed response rate. */
+static uint64_t pool_gap(const slipstream_tier_t* t) {
+    if (!t->cap || !t->reply_rate) return 0;
+    return MIN(48000u, 750000u * t->cap / t->reply_rate);
+}
+
 /* Sample between batches, without scheduling extra wakeups or speeding up
  * the independent path-count trials. A new resolver needs its own baseline. */
 static void pace_upload(slipstream_client_ctx_t* ctx, uint64_t now) {
@@ -1434,6 +1454,8 @@ static void pace_upload(slipstream_client_ctx_t* ctx, uint64_t now) {
         sample->share.upload_gap_us = slipstream_upload_interval(&sample->upload, now,
             path->delivered, path->total_bytes_lost, path->send_mtu, sample->share.upload_gap_us,
             upload && eligible);
+        if (eligible && upload && ctx->direction == SS_UPLOAD)
+            sample->share.upload_gap_us = MAX(sample->share.upload_gap_us, pool_gap(&ctx->up_tier));
     }
 }
 
@@ -1444,21 +1466,24 @@ static void measure_delivery(slipstream_client_ctx_t* ctx, uint64_t now) {
     if (dt < 900000) return;
     uint64_t tx = ctx->tx_bytes - ctx->measure_tx;
     uint64_t rx = ctx->metrics_stream_data_bytes - ctx->measure_rx;
+    uint64_t queries = ctx->metrics_dns_queries - ctx->measure_queries;
+    uint64_t replies = ctx->metrics_dns_responses - ctx->measure_replies;
+    ctx->measure_queries = ctx->metrics_dns_queries;
+    ctx->measure_replies = ctx->metrics_dns_responses;
     ctx->measure_tx = ctx->tx_bytes;
     ctx->measure_rx = ctx->metrics_stream_data_bytes;
+    bool fresh = ctx->last_measure && dt <= 2500000;
     ctx->last_measure = now;
     /* Concurrent transfers must not turn off pacing or discard the slower
      * direction's samples. A shared path stays available if either needs it. */
-    bool fresh = dt <= 2500000;
     uint64_t up_bps = fresh ? tx * 1000000 / dt : 0;
     uint64_t down_bps = fresh ? rx * 1000000 / dt : 0;
-    ctx->direction = 0;
-    if (fresh && (tx >= 32768 || (up_bps >= 8192 && now < ctx->bulk_until))) ctx->direction |= SS_UPLOAD;
-    if (fresh && (rx >= 32768 || (down_bps >= 8192 && now < ctx->bulk_until))) ctx->direction |= SS_DOWNLOAD;
-    slipstream_tier(&ctx->up_tier, now, (unsigned)ctx->available_count,
-                    fresh && tx >= 32768 ? SS_UPLOAD : 0, up_bps);
-    slipstream_tier(&ctx->down_tier, now, (unsigned)ctx->available_count,
-                    fresh && rx >= 32768 ? SS_DOWNLOAD : 0, down_bps);
+    unsigned slow = (up_bps >= 4096 ? SS_UPLOAD : 0) | (down_bps >= 4096 ? SS_DOWNLOAD : 0);
+    if (slow & ctx->slow_direction) ctx->bulk_until = now + 8000000;
+    ctx->slow_direction = slow;
+    ctx->direction = now < ctx->bulk_until ? slow : 0;
+    uint64_t total_rtt = 0;
+    unsigned measured = 0;
     for (int pi = 0; pi < ctx->cnx->nb_paths; ++pi) {
         picoquic_path_t* path = ctx->cnx->path[pi];
         size_t i = slipstream_client_find_resolver_by_path_id(ctx, ctx->cnx, path->unique_path_id);
@@ -1466,6 +1491,11 @@ static void measure_delivery(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver_path_t* sample = &ctx->resolvers[i].path;
         if (sample->measured && sample->id == path->unique_path_id && !path->path_is_standby &&
             path->delivered >= sample->last_delivered && path->received >= sample->last_received) {
+            if (sample->verified && !path->path_is_demoted && path->challenge_verified &&
+                !path->challenge_failed && sample->rtt && path->received > sample->last_received) {
+                total_rtt += sample->rtt;
+                measured++;
+            }
             uint64_t up = (path->delivered - sample->last_delivered) * 1000000 / dt;
             uint64_t down = (path->received - sample->last_received) * 1000000 / dt;
             if (ctx->direction & SS_UPLOAD) sample->up_rate = (sample->up_rate * 2 + up) / 3;
@@ -1475,6 +1505,21 @@ static void measure_delivery(slipstream_client_ctx_t* ctx, uint64_t now) {
         sample->last_received = path->received;
         sample->measured = now;
     }
+    unsigned maximum = (unsigned)MIN(ctx->server_address_count,
+        MIN(SLIPSTREAM_MAX_RESOLVER_PATHS, ctx->cnx->remote_parameters.initial_max_path_id + 1));
+    bool upload = ctx->direction == SS_UPLOAD;
+    slipstream_window_t window = {
+        .paths = (unsigned)ctx->available_count,
+        .rate = upload ? up_bps : down_bps,
+        .replies = replies * 1000000 / dt,
+        .efficiency = queries ? (upload ? tx : rx) / queries : 0,
+        .rtt = measured ? total_rtt / measured : 0,
+        .qloss = queries > replies ? (queries - replies) * 1000 / queries : 0
+    };
+    bool usable = queries >= 24 && measured >= 2 && now < ctx->bulk_until;
+    unsigned up = slipstream_tier(&ctx->up_tier, now, window, maximum, usable && upload);
+    unsigned down = slipstream_tier(&ctx->down_tier, now, window, maximum, usable && ctx->direction == SS_DOWNLOAD);
+    ctx->tuning = upload ? up : down;
 }
 
 /* An open local TCP socket is not necessarily a pending upload. In low
@@ -1497,7 +1542,10 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
         bool waking = ctx->power_hint == 'L' && hint != 'L';
         ctx->power_hint = hint;
         if (waking && ctx->first_stream) {
-            if (elapsed(now, ctx->last_activity) >= RESOLVER_STALL_US && !waiting_for_upload(ctx))
+            /* A newly readable socket may already be marked active in the
+             * same batch as the wake hint. Do not charge the preceding
+             * background idle time to that new request. */
+            if (elapsed(now, ctx->last_activity) >= RESOLVER_STALL_US)
                 ctx->demand_since = now;
             slipstream_client_note_poll_activity(ctx);
         }
@@ -1518,7 +1566,7 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->next_probe = ctx->next_health = ctx->next_launch = ctx->next_selection = now;
     ctx->last_progress = now;
     ctx->upload_sample_at = 0;
-    ctx->last_measure = ctx->direction = 0;
+    ctx->last_measure = ctx->direction = ctx->slow_direction = ctx->tuning = 0;
     ctx->up_tier = ctx->down_tier = (slipstream_tier_t){0};
     for (size_t i = 0; i < ctx->server_address_count; ++i) {
         resolver_t* resolver = &ctx->resolvers[i];
@@ -1606,6 +1654,12 @@ static void recheck_silent_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     }
 }
 
+/* Neither single-direction trial is valid during duplex traffic. */
+static unsigned learned_cap(const slipstream_client_ctx_t* ctx) {
+    return ctx->direction == SS_UPLOAD ? ctx->up_tier.cap :
+           ctx->direction == SS_DOWNLOAD ? ctx->down_tier.cap : 0;
+}
+
 static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     picoquic_cnx_t* cnx = ctx->cnx;
     if (ctx->first_stream == NULL) ctx->demand_since = 0;
@@ -1616,6 +1670,8 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         bool idle = !ctx->last_activity || elapsed(now, ctx->last_activity) >=
             (ctx->power_hint == 'L' ? 9000000u : 12000000u);
         size_t budget = idle ? 1 : (now < ctx->bulk_until ? SLIPSTREAM_MAX_RESOLVER_PATHS : 3);
+        unsigned learned = learned_cap(ctx);
+        if (learned) budget = MIN(budget, learned);
         if (budget != ctx->path_budget) {
             if (budget > ctx->path_budget) ctx->next_launch = ctx->next_probe = now;
             ctx->path_budget = budget;
@@ -1628,6 +1684,9 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     if (adaptive) measure_delivery(ctx, now);
     ctx->next_health = now + (adaptive && ctx->path_budget == 1 && ctx->first_stream == NULL ?
         5000000 : ctx->resolver_health_interval_us);
+    size_t cap = ctx->path_budget;
+    unsigned wanted = learned_cap(ctx);
+    if (wanted) cap = MIN(cap, wanted);
     size_t count = 0;
     size_t best = SIZE_MAX;
     size_t live = SIZE_MAX;
@@ -1655,6 +1714,9 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         uint64_t score = sample->rtt + sample->loss_permille * SLIPSTREAM_RESOLVER_LOSS_SCORE_US_PER_PERMILLE;
         if (!path->nb_retransmit && sample->bad_windows < SLIPSTREAM_RESOLVER_ACTIVE_BAD_WINDOWS)
             fastest = MIN(fastest, sample->rtt);
+        /* Keep a reduced pool stable. Reconsider a reserve when a selected
+         * route is impaired, not on every minor change of its loss score. */
+        if (wanted && sample->share.role == SS_RESERVE) score += 500000;
         size_t rank = count++;
         while (rank > 0 && scores[rank-1] > score) {
             ranked[rank] = ranked[rank-1];
@@ -1682,8 +1744,8 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
     /* Standby paths can go stale during idle. They still occupy QUIC slots,
      * so fill_paths() alone cannot reopen them. Revalidate only as many as
      * current demand requires. Keep the primary and all fresh paths intact. */
-    if (adaptive && count && count < ctx->path_budget && cnx->is_multipath_enabled) {
-        size_t needed = ctx->path_budget - count;
+    if (adaptive && count && count < cap && cnx->is_multipath_enabled) {
+        size_t needed = cap - count;
         for (int pi = 0; pi < cnx->nb_paths && needed; ++pi) {
             picoquic_path_t* path = cnx->path[pi];
             if (!path->path_is_standby || path->path_is_demoted || path->challenge_failed ||
@@ -1705,12 +1767,6 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
      * very different RTTs. Hysteresis avoids repeatedly demoting peers. */
     /* Reserve a place for the selected primary even when scores tie. */
     size_t available = 0;
-    size_t cap = ctx->path_budget;
-    if (adaptive && ctx->direction) {
-        unsigned wanted = MAX((ctx->direction & SS_UPLOAD) ? ctx->up_tier.cap : 0,
-                              (ctx->direction & SS_DOWNLOAD) ? ctx->down_tier.cap : 0);
-        if (wanted) cap = MIN(cap, wanted);
-    }
     size_t secondary_slots = cap - 1;
     bool active_rank[SLIPSTREAM_MAX_RESOLVER_PATHS] = {0};
     /* Prefer healthy peers, but a shared lossy network must not turn every
@@ -1777,6 +1833,8 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
             share->weight = (ctx->direction & SS_UPLOAD) ? up : down;
             share->poll_weight = (ctx->direction & SS_DOWNLOAD) ? down : up;
             if (standby) share->upload_gap_us = 0;
+            else if (ctx->direction == SS_UPLOAD)
+                share->upload_gap_us = MAX(share->upload_gap_us, pool_gap(&ctx->up_tier));
         }
         if (!standby) available++;
         if (cnx->is_multipath_enabled && cnx->path[pi]->path_is_standby != standby)
@@ -1797,7 +1855,7 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         ctx->reconnect_pending = true;
         return;
     }
-    bool report = old != ctx->active_resolver_index || count != ctx->verified_count ||
+    bool report = ctx->tuning || old != ctx->active_resolver_index || count != ctx->verified_count ||
         elapsed(now, ctx->last_status) >= (adaptive && ctx->direction ? 3000000u : 15000000u);
     if (available != ctx->available_count) report = true;
     ctx->available_count = available;
@@ -1825,6 +1883,7 @@ static uint64_t resolver_tick(picoquic_quic_t* quic, slipstream_client_ctx_t* ct
     /* A physical-network change can arrive while there is no live tunnel
      * to run adaptive_hints(). Wake the search without duplicating attempts. */
     if (!ctx->ready && ctx->control && __atomic_exchange_n(&ctx->network_changed, 0, __ATOMIC_RELAXED)) {
+        ctx->up_tier = ctx->down_tier = (slipstream_tier_t){0};
         for (size_t i = 0; i < ctx->server_address_count; ++i) {
             resolver_t* resolver = &ctx->resolvers[i];
             if (resolver->retry_at) resolver->attempted = false;
@@ -2221,6 +2280,17 @@ static int slipstream_connect(struct sockaddr_storage* server_address,
     return ret;
 }
 
+/* Android passes only a validated count and a reference rate, never IPs.
+ * Consume once, after start_search: reconnects and handoffs drop the hint. */
+static void load_tier_hint(slipstream_tier_t* t, const char* text) {
+    if (!text || !*text) return;
+    char* end;
+    unsigned long count = strtoul(text, &end, 10);
+    if (*end != ':' || count > SLIPSTREAM_MAX_RESOLVER_PATHS) return;
+    unsigned long rate = strtoul(end + 1, &end, 10);
+    if (!*end && rate <= 1000000000) slipstream_seed(t, (unsigned)count, rate);
+}
+
 int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addresses, size_t server_address_count, const char* domain_name, const char* cc_algo_id, bool gso, const size_t keep_alive_interval, slipstream_power_profile_t power_profile, bool metrics_enabled) {
     /* Start: start the QUIC process */
     int ret = 0;
@@ -2317,6 +2387,10 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
         client_ctx.resolvers[i].send_mtu = client_query_payload_budget;
     }
     start_search(&client_ctx, current_time);
+    if (power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
+        load_tier_hint(&client_ctx.up_tier, getenv("SSTREAM_UP_HINT"));
+        load_tier_hint(&client_ctx.down_tier, getenv("SSTREAM_DOWN_HINT"));
+    }
 
     // Create listening socket
     client_ctx.listen_sock = socket(AF_INET, SOCK_STREAM, 0);

@@ -192,4 +192,8 @@ if not meson.is_cross_build()
   upload_test = executable('test-upload-pacing', 'scripts/test-upload-pacing.c',
     include_directories: include_directories('include'), build_by_default: false)
   test('upload-pacing', upload_test)
+  wake_test = executable('test-path-wake', 'scripts/test-path-wake.c',
+    include_directories: include_directories('subprojects/picoquic/__CMake_build'),
+    dependencies: slipstream_cli_deps, build_by_default: false)
+  test('path-wake', wake_test)
 endif

@@ -29,9 +29,11 @@ typedef struct {
  * scheduler (priority, pacing and congestion window). Use a short epoch so
  * a path returning from standby never has a large backlog to catch up on. */
 typedef struct {
-    uint64_t epoch, origin, upload_gap_us;
+    uint64_t epoch, origin, upload_gap_us, poll_gap_us;
     slipstream_short_t* pending;
-    unsigned weight, poll_weight, role;
+    unsigned weight, poll_weight;
+    uint8_t role;
+    bool download;
     unsigned query_limit; /* Optional client-side resolver cap, independent of weight. */
 } slipstream_share_t;
 
@@ -40,6 +42,47 @@ typedef struct {
 typedef struct {
     uint64_t at, delivered, lost;
 } slipstream_upload_sample_t;
+
+typedef struct {
+    uint64_t at, sent, replies;
+} slipstream_poll_sample_t;
+
+/* With only two paths and very different RTTs, spacing the fast path
+ * can leave no other timely source of replies. Keep ordinary polling. */
+static inline bool slipstream_poll_pair_ok(uint64_t a, uint64_t b) {
+    uint64_t fast = a < b ? a : b, slow = a < b ? b : a;
+    return fast && slow / 4 < fast;
+}
+
+/* If one path goes quiet under load, the others need the full polling
+ * budget until the reply clocks settle again. Ignore stale baselines. */
+static inline bool slipstream_poll_interrupted(const slipstream_poll_sample_t* sample,
+        uint64_t now, uint64_t sent, uint64_t replies) {
+    return sample->at && now > sample->at && now - sample->at <= 3 * SLIPSTREAM_UPLOAD_SAMPLE_US &&
+        sent > sample->sent && replies != UINT64_MAX && replies >= sample->replies &&
+        replies - sample->replies < 2;
+}
+
+/* Estimate useful response cadence on each validated path. Packet number gaps
+ * are only a hint; never suppress ACKs, stream traffic, retransmits or PTO. */
+static inline uint64_t slipstream_poll_interval(slipstream_poll_sample_t* sample,
+        uint64_t now, uint64_t sent, uint64_t replies, uint64_t previous, bool download) {
+    slipstream_poll_sample_t last = *sample;
+    *sample = (slipstream_poll_sample_t){now, sent, replies};
+    if (!download || !last.at || now <= last.at || now - last.at > 3 * SLIPSTREAM_UPLOAD_SAMPLE_US ||
+        sent < last.sent || replies == UINT64_MAX || replies < last.replies) return 0;
+    uint64_t asked = sent - last.sent, answered = replies - last.replies;
+    if (answered >= 4 && asked >= 8 && asked > answered && asked - answered >= (asked + 4) / 5) {
+        uint64_t gap = (now - last.at) * 52 / 100 / answered;
+        if (gap > 40000) gap = 40000;
+        return previous ? (previous + gap) / 2 : gap;
+    }
+    return previous * 3 / 4;
+}
+
+static inline bool slipstream_poll_ready(const slipstream_share_t* share, uint64_t now, uint64_t last) {
+    return !share || !share->poll_gap_us || now >= last + share->poll_gap_us;
+}
 
 /* Estimate per-path spacing from QUIC delivery, not bytes read from TCP.
  * Start only after several losses; a good interval relaxes the cap rather
@@ -88,7 +131,14 @@ static inline uint64_t slipstream_route_rank(slipstream_share_t* share, uint64_t
     if (!share || !share->role) return last;
     /* Break ties between responsive peers by least recent use. Avoid
      * repeatedly choosing path[0] just because it comes first. */
-    if (interactive) return (last >> 1) | (share->role == SS_INTERACTIVE ? 0 : (UINT64_C(1) << 63));
+    if (interactive) {
+        /* During uploads keep the existing choice between bulk and support.
+         * On a download, prefer bulk over a less reliable support path. */
+        if (!share->download) return (last >> 1) | (share->role == SS_INTERACTIVE ? 0 : (UINT64_C(1) << 63));
+        unsigned tier = share->role == SS_INTERACTIVE ? 0 : share->role == SS_BULK ? 1 : 2;
+        return ((uint64_t)tier << 62) | (last >> 2);
+    }
+    if (poll && !slipstream_poll_ready(share, now, last)) return UINT64_MAX - 1;
     unsigned weight = poll ? share->poll_weight : share->weight;
     if (!weight) return last;
     if (share->epoch != now / 100000 || sent < share->origin) {

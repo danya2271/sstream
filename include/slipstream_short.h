@@ -58,9 +58,9 @@ static const uint8_t* slipstream_short_data(picoquic_cnx_t* cnx, uint64_t stream
     return NULL;
 }
 
-/* Use another path only if QUIC has already scheduled bulk traffic there.
- * The caller commits the prefix only if new stream data follows it. Keep
- * room for the length varint and bulk frame; never create a new wakeup. */
+/* Only use another path already scheduled for bulk traffic or an optional
+ * download poll. Keep room for the length varint and a following bulk frame;
+ * a poll can be replaced outright. Never create an extra wakeup. */
 static uint8_t* slipstream_short_repeat(picoquic_cnx_t* cnx, picoquic_path_t* path, uint64_t now,
         uint8_t* out, uint8_t* end) {
     const slipstream_share_t* share = (const slipstream_share_t*)path->app_path_ctx;

@@ -66,6 +66,15 @@ can reduce the connection MTU. `SSTREAM handshake` reports early close or
 incomplete handshake separately, with elapsed time and numeric QUIC errors.
 While searching, retries after these events back off from 1 to 8 seconds per
 candidate. An Android physical-network change can wake a waiting search.
+With at least two active Adaptive paths and recent progress outside bulk
+uploads, the client prefers previously verified peers for background probes.
+The client starts retries of unproven peers 500 ms apart and only while
+fewer than two probes are running. First attempts keep racing. A removed
+path that carried data can retry once after 5 s instead of 15 s. Failure
+still increases its backoff.
+A physical network change clears this history but preserves ownership of
+in-flight attempts. These hints never replace path validation.
+
 The first confirmed connection owns the local streams. Other candidates must
 pass an independent handshake and QUIC path validation before being counted.
 Healthy paths share the session; replacing a path does not replay TCP data.
@@ -105,6 +114,8 @@ unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts
 ```
 
 Pass `6` as the final argument when testing one previous-generation peer.
+Pass `3` for two working paths, a third returning during a network change
+and simultaneous short streams during the same bidirectional transfer.
 
 ### Power profiles and diagnostics
 
@@ -131,8 +142,10 @@ The client supports four power profiles:
   Both endpoints lower the priority of a stream after a 16 KiB burst and
   restore it after 500 ms of inactivity. One or two responsive paths prefer
   short requests and retain headroom by reducing their bulk weights. Slow
-  or lossy paths receive support traffic, and sustained high loss can put
-  a secondary path in reserve for three seconds before another trial.
+  or lossy paths receive support traffic. During small-pool downloads with
+  adaptive polling, short requests prefer interactive, then bulk, then
+  support paths. Upload weights and pacing are unchanged. Sustained high loss can
+  put a secondary path in reserve for three seconds before another trial.
   Linux servers check for ready upstream data again without blocking before
   replying to the current DNS batch, and skip unchanged priority scans.
   On Android, screen off or battery saver raises idle backoff and extends the
@@ -214,9 +227,23 @@ STREAM fragments (224 bytes total per burst, at most one burst per 125 ms)
 on a different active path. It reads data from QUIC's pending queue only,
 16–110 ms after the burst starts. It keeps the original stream offsets and
 skips acknowledged ranges, retired packets and reset streams. A repeat is
-sent only alongside new bulk stream data, never on a dedicated timer or in
-a separate poll. It takes some payload space from that packet. Normal QUIC
-loss recovery stays active. No server update is required.
+sent alongside new bulk stream data, or instead of an already scheduled
+empty poll on another path during a two- or three-path bulk download. No
+extra timer or packet is scheduled. Normal QUIC loss recovery stays active.
+No server update is required.
+
+If only two paths are verified and either RTT is unknown or one RTT is at
+least four times the other, retain ordinary polling and request priority.
+Do not replace an empty poll with a repeat for this pair.
+
+During bulk downloads with two or three active paths, the client compares
+per-path QUIC packet sequence advances every 400 ms. A deficit of at least
+20% with eight sends and four replies can space optional empty polls at
+52% of the estimated reply interval (up to 40 ms). This is an estimate,
+not an exact DNS loss count. If a queried path shows fewer than two replies
+in a sample, all paths resume ordinary polling for 3.2 s. The next sample
+can extend that window. ACKs, stream frames, retransmissions and PTO
+probes are not suppressed. DNS label lengths and MTU limits are unchanged.
 
 The individual path control needs at least four MTUs of acknowledged QUIC
 bytes, more than one MTU of lost bytes and at least 12.5% estimated loss.

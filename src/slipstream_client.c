@@ -54,6 +54,7 @@ void client_sighandler(int signum) {
 #define RESOLVER_STAGGER_US 160000
 #define RESOLVER_SILENT_TIMEOUT_US 3000000
 #define RESOLVER_HANDSHAKE_TIMEOUT_US 10000000
+#define RESOLVER_RETRY_INITIAL_US 15000000
 #define RESOLVER_RETRY_MAX_US 120000000
 #define RESOLVER_HANDSHAKE_RETRY_MAX_US 8000000
 #define RESOLVER_STALL_US 6000000
@@ -104,6 +105,7 @@ typedef struct {
     slipstream_share_t share;
     uint64_t measured, last_delivered, last_received, up_rate, down_rate;
     slipstream_upload_sample_t upload;
+    slipstream_poll_sample_t polls;
     uint64_t probe_progress, probe_sequence, last_empty;
 } resolver_path_t;
 
@@ -117,6 +119,7 @@ typedef struct {
     uint8_t mtu_bad_windows;
     bool attempted;
     bool qualified;
+    bool proven;
 } resolver_t;
 
 typedef struct {
@@ -168,7 +171,7 @@ typedef struct st_slipstream_client_ctx_t {
     uint64_t burst_until;
     uint64_t traffic_window;
     uint64_t traffic_bytes;
-    uint64_t upload_sample_at, upload_tx;
+    uint64_t upload_sample_at, upload_tx, poll_recover_until;
     uint64_t bulk_until, last_measure, measure_tx, measure_rx;
     uint64_t measure_queries, measure_replies;
     slipstream_tier_t up_tier, down_tier;
@@ -1056,7 +1059,7 @@ static uint64_t elapsed(uint64_t now, uint64_t then) {
 }
 
 static void penalize(resolver_t* resolver, uint64_t now) {
-    resolver->backoff = resolver->backoff == 0 ? 15000000 :
+    resolver->backoff = resolver->backoff == 0 ? RESOLVER_RETRY_INITIAL_US :
         MIN(resolver->backoff * 2, RESOLVER_RETRY_MAX_US);
     resolver->retry_at = now + resolver->backoff;
 }
@@ -1143,7 +1146,7 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->verified_count = ctx->available_count = 0;
     ctx->last_activity = ctx->burst_until = ctx->bulk_until = 0;
     ctx->traffic_window = ctx->traffic_bytes = 0;
-    ctx->upload_sample_at = 0;
+    ctx->upload_sample_at = ctx->poll_recover_until = 0;
     ctx->last_measure = ctx->direction = ctx->slow_direction = ctx->tuning = 0;
     ctx->pending_short = (slipstream_short_t){0};
     ctx->up_tier = ctx->down_tier = (slipstream_tier_t){0};
@@ -1179,9 +1182,26 @@ static void clear_attempt(resolver_attempt_t* slot) {
     *slot = (resolver_attempt_t){0};
 }
 
+/* A handoff clears old failures, not in-flight handshakes. Preserve their
+ * ownership of the resolver slot so the next round cannot launch duplicates. */
+static void reset_probe_history(slipstream_client_ctx_t* ctx) {
+    for (size_t i = 0; i < ctx->server_address_count; ++i) {
+        resolver_t* resolver = &ctx->resolvers[i];
+        resolver->backoff = resolver->retry_at = 0;
+        resolver->proven = resolver->attempted = false;
+    }
+    for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
+        resolver_attempt_t* slot = &ctx->attempts[i];
+        if (slot->cnx) ctx->resolvers[slot->index].attempted = true;
+    }
+}
+
 static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, uint64_t now) {
     const size_t limit = MIN(ctx->server_address_count,
         ctx->energy_saving_multipath ? 2u : SLIPSTREAM_MAX_RESOLVER_PATHS);
+    bool background = ctx->ready && ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE &&
+        ctx->available_count >= 2 && elapsed(now, ctx->last_progress) < 1000000 &&
+        !(ctx->direction & SS_UPLOAD);
     resolver_attempt_t* empty = NULL;
     size_t busy = 0;
     for (size_t i = 0; i < limit; ++i) {
@@ -1202,6 +1222,11 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
             uint64_t timeout = progress || ctx->server_address_count == 1 ?
                 RESOLVER_HANDSHAKE_TIMEOUT_US : RESOLVER_SILENT_TIMEOUT_US;
             if (!progress && !ctx->ready && ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE &&
+                ctx->server_address_count > limit) timeout = 1500000;
+            /* A completely silent background handshake must not block untried
+             * entries in a large catalogue. Keep full time for a known path,
+             * any handshake progress, or reconnects during an outage. */
+            if (background && !progress && !ctx->resolvers[slot->index].proven &&
                 ctx->server_address_count > limit) timeout = 1500000;
             uint64_t age = elapsed(now, slot->started);
             if (closed || age >= timeout) {
@@ -1255,8 +1280,11 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
         if (resolver->retry_at > now) {
             if (resolver->retry_at < retry) retry = resolver->retry_at;
         } else if (!resolver->attempted) {
-            index = i;
-            break;
+            if (index == SIZE_MAX) index = i;
+            if (!background || resolver->proven) {
+                index = i;
+                break;
+            }
         } else {
             /* A fast refusal may cool down while the rest of the catalogue
              * is being tried. Do not wait for a silent peer's longer delay. */
@@ -1274,12 +1302,20 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
         return;
     }
     resolver_t* resolver = &ctx->resolvers[index];
+    /* First visits still race. Stagger repeat probes of silent routes only,
+     * without slowing a returning verified peer or an emergency search. */
+    bool retry_silent = background && resolver->backoff && !resolver->proven;
+    if (retry_silent && busy >= 2) {
+        ctx->next_launch = now + 250000;
+        return;
+    }
     resolver->attempted = true;
     resolver->retry_at = 0;
     ctx->cursor = (index + 1) % ctx->server_address_count;
     uint64_t stagger = RESOLVER_STAGGER_US;
     if (ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
         if (!ctx->ready) stagger = busy < 2 ? 80000 : 45000;
+        else if (retry_silent) stagger = 500000;
         else if (now < ctx->bulk_until) stagger = 70000;
     }
     ctx->next_launch = now + stagger;
@@ -1307,6 +1343,7 @@ static bool claim_connection(slipstream_client_ctx_t* ctx, picoquic_cnx_t* cnx, 
         ctx->next_selection = now + ctx->resolver_reselection_interval_us;
         resolver_t* resolver = &ctx->resolvers[slot->index];
         resolver->backoff = resolver->retry_at = 0;
+        resolver->proven = true;
         resolver->path.id = cnx->path[0]->unique_path_id;
         resolver->path.share.query_limit = (unsigned)resolver->send_mtu;
         cnx->path[0]->app_path_ctx = &resolver->path.share;
@@ -1338,6 +1375,7 @@ static void sample_path(slipstream_client_ctx_t* ctx, size_t index, picoquic_pat
         sample->rtt = path->smoothed_rtt == PICOQUIC_INITIAL_RTT && path->rtt_min ?
             path->rtt_min : path->smoothed_rtt;
         ctx->last_progress = now;
+        resolver->proven = true;
         if (!sample->verified) {
             resolver->retry_at = resolver->backoff = 0;
             sample->verified = true;
@@ -1436,7 +1474,7 @@ static uint64_t pool_gap(const slipstream_tier_t* t) {
 
 /* Sample between batches, without scheduling extra wakeups or speeding up
  * the independent path-count trials. A new resolver needs its own baseline. */
-static void pace_upload(slipstream_client_ctx_t* ctx, uint64_t now) {
+static void pace_queries(slipstream_client_ctx_t* ctx, uint64_t now) {
     uint64_t dt = elapsed(now, ctx->upload_sample_at);
     if (ctx->upload_sample_at && dt < SLIPSTREAM_UPLOAD_SAMPLE_US) return;
     uint64_t tx = ctx->tx_bytes - ctx->upload_tx;
@@ -1444,6 +1482,9 @@ static void pace_upload(slipstream_client_ctx_t* ctx, uint64_t now) {
      * Do not interpret stale samples after idle or a handoff as demand. */
     bool upload = ctx->upload_sample_at && now < ctx->bulk_until &&
         dt <= 3 * SLIPSTREAM_UPLOAD_SAMPLE_US && tx >= dt * 5000 / 1000000;
+    bool download = !upload && ctx->direction == SS_DOWNLOAD && now < ctx->bulk_until &&
+        ctx->available_count >= 2 && ctx->available_count <= 3;
+    bool interrupted = false;
     ctx->upload_sample_at = now;
     ctx->upload_tx = ctx->tx_bytes;
     for (int pi = 0; pi < ctx->cnx->nb_paths; ++pi) {
@@ -1453,11 +1494,25 @@ static void pace_upload(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver_path_t* sample = &ctx->resolvers[i].path;
         bool eligible = sample->id == path->unique_path_id && path->challenge_verified &&
             !path->path_is_standby && !path->path_is_demoted && !path->challenge_failed;
+        uint64_t replies = picoquic_sack_list_last(&path->ack_ctx.sack_list);
+        if (download && eligible && slipstream_poll_interrupted(&sample->polls, now,
+                path->pkt_ctx.send_sequence, replies)) interrupted = true;
+        sample->share.poll_gap_us = slipstream_poll_interval(&sample->polls, now,
+            path->pkt_ctx.send_sequence, replies, sample->share.poll_gap_us,
+            eligible && sample->share.download && download && now >= ctx->poll_recover_until);
         sample->share.upload_gap_us = slipstream_upload_interval(&sample->upload, now,
             path->delivered, path->total_bytes_lost, path->send_mtu, sample->share.upload_gap_us,
             upload && eligible);
         if (eligible && upload && ctx->direction == SS_UPLOAD)
             sample->share.upload_gap_us = MAX(sample->share.upload_gap_us, pool_gap(&ctx->up_tier));
+    }
+    if (interrupted) {
+        /* Release all paths in this batch, including those sampled first. */
+        ctx->poll_recover_until = now + 8 * SLIPSTREAM_UPLOAD_SAMPLE_US;
+        for (int pi = 0; pi < ctx->cnx->nb_paths; ++pi) {
+            slipstream_share_t* share = ctx->cnx->path[pi]->app_path_ctx;
+            if (share) share->poll_gap_us = 0;
+        }
     }
 }
 
@@ -1568,12 +1623,12 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
     ctx->next_probe = ctx->next_health = ctx->next_launch = ctx->next_selection = now;
     ctx->last_progress = now;
     ctx->pending_short = (slipstream_short_t){0};
-    ctx->upload_sample_at = 0;
+    ctx->upload_sample_at = ctx->poll_recover_until = 0;
     ctx->last_measure = ctx->direction = ctx->slow_direction = ctx->tuning = 0;
     ctx->up_tier = ctx->down_tier = (slipstream_tier_t){0};
+    reset_probe_history(ctx);
     for (size_t i = 0; i < ctx->server_address_count; ++i) {
         resolver_t* resolver = &ctx->resolvers[i];
-        resolver->backoff = resolver->retry_at = 0;
         resolver->path.bad_windows = resolver->path.slow = 0;
         resolver->path.up_rate = resolver->path.down_rate = resolver->path.loss_permille = 0;
         resolver->path.measured = resolver->path.loss_since = 0;
@@ -1581,6 +1636,9 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver->path.share.role = SS_NORMAL;
         resolver->path.upload = (slipstream_upload_sample_t){0};
         resolver->path.share.upload_gap_us = 0;
+        resolver->path.share.poll_gap_us = 0;
+        resolver->path.share.download = false;
+        resolver->path.polls = (slipstream_poll_sample_t){0};
         resolver->path.probe_progress = resolver->path.last_empty = 0;
     }
     for (int i = 0; i < ctx->cnx->nb_paths; ++i) {
@@ -1681,7 +1739,7 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
             ctx->next_health = now;
         }
     }
-    if (adaptive) pace_upload(ctx, now);
+    if (adaptive) pace_queries(ctx, now);
     recheck_silent_paths(ctx, now);
     if (now < ctx->next_health) return;
     if (adaptive) measure_delivery(ctx, now);
@@ -1807,6 +1865,9 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
             secondary_slots--;
         }
     }
+    bool download = adaptive && ctx->direction == SS_DOWNLOAD && (count == 3 ||
+        (count == 2 && slipstream_poll_pair_ok(ctx->resolvers[ranked[0]].path.rtt,
+                                               ctx->resolvers[ranked[1]].path.rtt)));
     unsigned interactive_slots = count >= 5 ? 2 : 1;
     for (size_t rank = 0; rank < count; ++rank) {
         size_t i = ranked[rank];
@@ -1837,6 +1898,8 @@ static void maintain_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
             }
             share->weight = (ctx->direction & SS_UPLOAD) ? up : down;
             share->poll_weight = (ctx->direction & SS_DOWNLOAD) ? down : up;
+            share->download = !standby && download;
+            if (!share->download) share->poll_gap_us = 0;
             if (standby) share->upload_gap_us = 0;
             else if (ctx->direction == SS_UPLOAD)
                 share->upload_gap_us = MAX(share->upload_gap_us, pool_gap(&ctx->up_tier));
@@ -1889,11 +1952,7 @@ static uint64_t resolver_tick(picoquic_quic_t* quic, slipstream_client_ctx_t* ct
      * to run adaptive_hints(). Wake the search without duplicating attempts. */
     if (!ctx->ready && ctx->control && __atomic_exchange_n(&ctx->network_changed, 0, __ATOMIC_RELAXED)) {
         ctx->up_tier = ctx->down_tier = (slipstream_tier_t){0};
-        for (size_t i = 0; i < ctx->server_address_count; ++i) {
-            resolver_t* resolver = &ctx->resolvers[i];
-            if (resolver->retry_at) resolver->attempted = false;
-            resolver->backoff = resolver->retry_at = 0;
-        }
+        reset_probe_history(ctx);
         ctx->next_launch = now;
         fprintf(stderr, "SSTREAM network recheck searching\n");
     }
@@ -2221,7 +2280,15 @@ int slipstream_client_callback(picoquic_cnx_t* cnx,
         for (size_t i = 0; i < client_ctx->server_address_count; ++i) {
             resolver_t* resolver = &client_ctx->resolvers[i];
             if (resolver->path.id != stream_id) continue;
-            penalize(resolver, picoquic_current_time());
+            uint64_t now = picoquic_current_time();
+            penalize(resolver, now);
+            /* Give a formerly useful peer one early retry. A failed trial
+             * still backs off exponentially, just like unknown addresses. */
+            if (client_ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE && resolver->proven &&
+                resolver->path.rx_bytes && resolver->backoff == RESOLVER_RETRY_INITIAL_US) {
+                resolver->retry_at = now + 5000000;
+                resolver->attempted = false;
+            }
             resolver->path = (resolver_path_t){ .id = SLIPSTREAM_RESOLVER_PATH_ID_UNKNOWN };
             client_ctx->next_launch = client_ctx->next_probe = client_ctx->next_health = 0;
             break;

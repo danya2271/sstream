@@ -27,6 +27,29 @@ int main(void) {
     CHECK(slipstream_upload_interval(&a, 11 * dt, 1000, 200, 100, gap, true) == 0);
     CHECK(slipstream_upload_interval(&a, 12 * dt, 2000, 500, 100, gap, false) == 0);
     CHECK(slipstream_upload_interval(&a, 13 * dt, 3000, 500, 100, 0, true) == 0);
+    /* The fourfold RTT guard is independent of route ordering. */
+    CHECK(slipstream_poll_pair_ok(100000, 399999));
+    CHECK(slipstream_poll_pair_ok(155000, 100000));
+    CHECK(!slipstream_poll_pair_ok(100000, 400000));
+    CHECK(!slipstream_poll_pair_ok(320000, 75000));
+    CHECK(!slipstream_poll_pair_ok(0, 100000));
+    /* Optional polls have an independent, bounded interval. */
+    slipstream_poll_sample_t polls = {0};
+    CHECK(!slipstream_poll_interval(&polls, dt, 0, 0, 0, true));
+    CHECK(slipstream_poll_interval(&polls, 2 * dt, 25, 20, 0, true) == 10400);
+    CHECK(slipstream_poll_interval(&polls, 3 * dt, 50, 45, 12000, true) == 9000);
+    CHECK(slipstream_poll_interval(&polls, 4 * dt, 60, 49, 0, true) == 40000);
+    CHECK(!slipstream_poll_interval(&polls, 5 * dt, 70, 53, 40000, false));
+    CHECK(!slipstream_poll_interval(&polls, 6 * dt, 80, UINT64_MAX, 40000, true));
+    CHECK(!slipstream_poll_interval(&polls, 7 * dt, 90, 60, 40000, true));
+    CHECK(!slipstream_poll_interval(&polls, 12 * dt, 100, 64, 40000, true));
+    CHECK(slipstream_poll_interrupted(&polls, 13 * dt, 110, 64));
+    CHECK(slipstream_poll_interrupted(&polls, 13 * dt, 110, 65));
+    CHECK(!slipstream_poll_interrupted(&polls, 13 * dt, 110, 66));
+    CHECK(!slipstream_poll_interrupted(&polls, 13 * dt, 100, 64));
+    CHECK(!slipstream_poll_interrupted(&polls, 13 * dt, 110, UINT64_MAX));
+    CHECK(!slipstream_poll_interrupted(&polls, 13 * dt, 110, 0));
+    CHECK(!slipstream_poll_interrupted(&polls, 16 * dt, 110, 64));
     /* Honor a previously scheduled earlier wakeup, including other paths. */
     slipstream_share_t share = { .upload_gap_us = 10000 };
     uint64_t wake = 3000;
@@ -43,6 +66,16 @@ int main(void) {
     CHECK(slipstream_route_rank(&quick, dt, 0, 19, true, false) <
           slipstream_route_rank(&bulk, dt, 0, 7, true, false));
     CHECK(slipstream_route_rank(NULL, dt, 0, 7, true, false) == 7);
+    slipstream_share_t weak = { .role = SS_SUPPORT, .poll_gap_us = 10000 };
+    CHECK(slipstream_route_rank(&bulk, dt, 0, 100, true, false) >
+          slipstream_route_rank(&weak, dt, 0, 1, true, false));
+    bulk.download = weak.download = true;
+    CHECK(slipstream_route_rank(&bulk, dt, 0, 100, true, false) <
+          slipstream_route_rank(&weak, dt, 0, 1, true, false));
+    CHECK(!slipstream_poll_ready(&weak, 10999, 1000));
+    CHECK(slipstream_poll_ready(&weak, 11000, 1000));
+    CHECK(slipstream_upload_ready(&weak, 1001, 1000, &wake));
+    CHECK(slipstream_route_rank(&weak, 1001, 0, 1000, false, true) == UINT64_MAX - 1);
     /* Both paths must start the weighted epoch at the same byte count.
      * Interactive ranks only compare role and time, not byte counters. */
     CHECK(slipstream_route_rank(&quick, dt, 0, 7, false, false) == 1);

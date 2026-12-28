@@ -132,6 +132,32 @@ function(slipstream_weighted_sender)
     message(FATAL_ERROR "Review the Slipstream upload wake-up for this picoquic revision")
   endif()
   string(REPLACE "${old}" "${new}" code "${code}")
+  # Limit only the optional poll frame. Do not retain a deferred request:
+  # incoming packets and the independent app timer arm the next opportunity.
+  set(old [=[if (ret == 0 && cnx->is_poll_requested && length <= header_length) {
+                        if (bytes_next < bytes_max) {
+                            *bytes_next++ = picoquic_frame_type_poll;
+                            length++;
+                            cnx->is_poll_requested = 0;
+                        }
+                    }]=])
+  set(new [=[if (ret == 0 && cnx->is_poll_requested && length <= header_length && bytes_next < bytes_max) {
+                        cnx->is_poll_requested = 0;
+                        if (slipstream_poll_ready(share, current_time, path_x->last_sent_time)) {
+                            uint8_t* fresh = bytes_next;
+                            if (share && share->download && cnx->client_mode && cnx->is_multipath_enabled &&
+                                !path_x->is_pto_required && length == header_length && bytes_next == bytes + length)
+                                bytes_next = slipstream_short_repeat(cnx, path_x, current_time, fresh, bytes_max);
+                            if (bytes_next == fresh) *bytes_next++ = picoquic_frame_type_poll;
+                            else is_pure_ack = 0;
+                            length = bytes_next - bytes;
+                        }
+                    }]=])
+  string(FIND "${code}" "${old}" offset)
+  if(offset EQUAL -1)
+    message(FATAL_ERROR "Review the Slipstream optional poll frame")
+  endif()
+  string(REPLACE "${old}" "${new}" code "${code}")
   # Only consider newly formatted stream frames. Do not copy previously
   # repeated frames or create a separate transmission for a short request.
   set(old [=[                bytes_next = picoquic_format_available_stream_frames(cnx, path_x, bytes_next, bytes_max, UINT64_MAX,

@@ -77,6 +77,8 @@ async def test(server, client, work, limit):
         for n in range(18):
             addr = f'127.1.0.{n+1}'
             route = Route(n)
+            if limit == 3:
+                route.up = n < 2
             await loop.create_datagram_endpoint(lambda: route, local_addr=(addr, 18553))
             routes.append(route)
             args += ['--resolver', f'{addr}:18553']
@@ -115,27 +117,65 @@ async def test(server, client, work, limit):
                 reader.readexactly(len(payload)), send(), exercise(cut)), 40)
             assert received == payload
 
-        # Legacy clients can only exercise the original six-path scenario.
-        await transfer(cut=limit < 12)
-        cl.stdin.write(b'L')
-        await cl.stdin.drain()
-        await asyncio.sleep(17 if limit == 12 else 12)
-        cl.stdin.write(b'A')
-        await cl.stdin.drain()
-        writer.write(b'resume')
-        await writer.drain()
-        assert await asyncio.wait_for(reader.readexactly(6), 4) == b'resume'
-        if limit == 12:
-            # Stale standby paths must carry traffic again before we cut three.
-            await transfer(cut=True)
-        writer.close()
-        text = log.read_text()
-        assert text.count('SSTREAM searching') == 1
-        assert max(map(int, re.findall(r'SSTREAM stats active=(\d+)', text))) == limit
-        if limit == 12:
-            assert 'direction=3 ' in text and ' rates=' in text
-            assert ':I:' in text and ':B:' in text
-        print('PASS: duplex, parallel pings, three routes down, idle and resume, limit', limit)
+        if limit == 3:
+            # Keep two paths carrying data while the other sixteen ignore
+            # handshakes. Restore a third after its failed trial, then signal
+            # a handoff while more independent probes are in flight.
+            async def recover():
+                while 'SSTREAM failed index=3\n' not in log.read_text():
+                    await asyncio.sleep(.05)
+                assert 'verified=2 ' in log.read_text()
+                routes[2].up = True
+                cl.stdin.write(b'N')
+                await cl.stdin.drain()
+                while 'verified=3 ' not in log.read_text():
+                    await asyncio.sleep(.05)
+                count = routes[2].answers
+                await asyncio.gather(*(ping(i) for i in range(8)))
+                await asyncio.sleep(.6)
+                assert routes[2].answers > count + 3
+
+            received, _, _ = await asyncio.wait_for(asyncio.gather(
+                reader.readexactly(len(payload)), send(), recover()), 14)
+            assert received == payload
+            writer.close()
+            text = log.read_text()
+            assert text.count('SSTREAM searching') == 1 and 'SSTREAM network recheck' in text
+            assert 'SSTREAM restart' not in text
+            # Silent resolvers cannot launch twice before the previous
+            # handshake has timed out, even across a network handoff.
+            busy = set()
+            for event, idx in re.findall(r'(connect attempt:|failed) index=(\d+)', text):
+                if int(idx) > 3:
+                    if event == 'failed':
+                        busy.discard(idx)
+                    else:
+                        assert idx not in busy, f'duplicate probe for {idx}'
+                        busy.add(idx)
+            assert all(p.returncode is None for p in processes)
+            print('PASS: two paths, a returning third, network handoff and unchanged TCP stream')
+        else:
+            # Legacy clients can only exercise the original six-path scenario.
+            await transfer(cut=limit < 12)
+            cl.stdin.write(b'L')
+            await cl.stdin.drain()
+            await asyncio.sleep(17 if limit == 12 else 12)
+            cl.stdin.write(b'A')
+            await cl.stdin.drain()
+            writer.write(b'resume')
+            await writer.drain()
+            assert await asyncio.wait_for(reader.readexactly(6), 4) == b'resume'
+            if limit == 12:
+                # Stale standby paths must carry traffic again before we cut three.
+                await transfer(cut=True)
+            writer.close()
+            text = log.read_text()
+            assert text.count('SSTREAM searching') == 1
+            assert max(map(int, re.findall(r'SSTREAM stats active=(\d+)', text))) == limit
+            if limit == 12:
+                assert 'direction=3 ' in text and ' rates=' in text
+                assert ':I:' in text and ':B:' in text
+            print('PASS: duplex, parallel pings, three routes down, idle and resume, limit', limit)
     except BaseException:
         if log.exists():
             print(log.read_text()[-3200:], file=sys.stderr)

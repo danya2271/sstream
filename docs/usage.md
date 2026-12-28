@@ -36,6 +36,13 @@ The server reserves connection-table capacity for 1,024 tunnel clients by
 default. Deployments that need a different limit can set
 `SLIPSTREAM_MAX_CONNECTIONS` to a value from 1 through 65,535.
 
+The server sweeps unfinished handshakes after 30 seconds from their start
+and expires sessions after 60 seconds without a received QUIC packet. The
+sweep also runs without DNS traffic. It closes the abandoned session's TCP
+sockets, not those of active peers. `SStream cleanup` reports retired and
+remaining sessions. Keepalives and active polling count as QUIC activity;
+clients with both disabled must reconnect after a long idle period.
+
 The server monitors nonblocking TCP sockets using epoll on Linux and poll
 elsewhere. Both peers advance QUIC stream credit as the local TCP socket
 accepts data. Output queues are limited to 128 KiB per stream and 64 MiB
@@ -296,6 +303,12 @@ an in-session DNS request-size limit with a byte-checked TCP echo, run:
 
 ```sh
 unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts/test-resolver-recovery.py build/slipstream-server build/slipstream-client'
+```
+
+To check idle cleanup while a separate stream stays active (about 75 seconds):
+
+```sh
+unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 scripts/test-session-cleanup.py build/slipstream-server build/slipstream-client'
 ```
 
 For a reproducible desktop baseline, enable counters explicitly:

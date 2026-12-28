@@ -60,6 +60,7 @@ static bool server_stream_logs_enabled = false;
 static bool server_packed_queries_enabled = false;
 
 #define SLIPSTREAM_SERVER_CONNECTIONS_DEFAULT 1024u
+#define SLIPSTREAM_SERVER_IDLE_MS 60000u
 #define SLIPSTREAM_SERVER_CONNECTIONS_MAX 65535u
 #define SLIPSTREAM_DNS_SAFE_UDP_PAYLOAD 1232u
 
@@ -719,22 +720,39 @@ int slipstream_server_sockloop_callback(picoquic_quic_t* quic, picoquic_packet_l
     }
     if (cb_mode == picoquic_packet_loop_before_select) {
         if (should_shutdown) return -1;
+        /* Only connection-bound responses can be matched to DNS questions.
+         * Unlike the generic QUIC loop we never send from the stateless queue.
+         * Release unmatched entries, never route them to a later DNS client. */
+        picoquic_stateless_packet_t* unmatched;
+        while ((unmatched = picoquic_dequeue_stateless_packet(quic)) != NULL)
+            picoquic_delete_stateless_packet(unmatched);
         apply_stream_priorities(default_ctx, picoquic_current_time());
         /* DNS is request-driven: a cancelled handshake or vanished client
          * never calls prepare_packet again. Reap only between packet batches. */
         uint64_t now = picoquic_current_time();
         if (now >= default_ctx->sweep_deadline) {
             default_ctx->sweep_deadline = now + 1000000;
+            unsigned expired = 0, abandoned = 0;
             for (picoquic_cnx_t* c = picoquic_get_first_cnx(quic); c != NULL;) {
                 picoquic_cnx_t* next = picoquic_get_next_cnx(c);
-                uint64_t idle = c->idle_timeout;
-                if (idle < 60000000) idle = 60000000;
-                if (c->cnx_state == picoquic_state_disconnected ||
-                    (now > c->latest_receive_time && now - c->latest_receive_time > idle)) {
+                /* A DNS server has no independent send timer. Bound ownership
+                 * even before transport parameters are negotiated, or when the
+                 * peer never returns. Do not refresh half-open sessions on PTO. */
+                bool pending = c->is_half_open;
+                uint64_t since = pending ? c->start_time : c->latest_receive_time;
+                uint64_t limit = pending ? PICOQUIC_MICROSEC_HANDSHAKE_MAX :
+                    SLIPSTREAM_SERVER_IDLE_MS * 1000ull;
+                if (c->cnx_state == picoquic_state_disconnected) {
+                    picoquic_delete_cnx(c);
+                } else if (now >= since && now - since >= limit) {
+                    if (pending) abandoned++; else expired++;
                     picoquic_delete_cnx(c);
                 }
                 c = next;
             }
+            if (expired || abandoned)
+                fprintf(stderr, "SStream cleanup idle=%u unfinished=%u remaining=%u pending=%u\n",
+                    expired, abandoned, picoquic_current_number_connections(quic), quic->current_number_half_open);
             for (slipstream_server_ctx_t* c = default_ctx->next_ctx; c; c = c->next_ctx) {
                 update_response_limits(c);
                 for (slipstream_server_stream_ctx_t* s = c->first_stream; s;) {
@@ -761,6 +779,9 @@ int slipstream_server_callback(picoquic_cnx_t* cnx,
 
     if (callback_ctx == NULL) return 0;
     if (callback_ctx == picoquic_get_default_callback_context(picoquic_get_quic_ctx(cnx))) {
+        /* Some attempts expire before their first application callback. */
+        if (fin_or_event == picoquic_callback_close || fin_or_event == picoquic_callback_application_close ||
+            fin_or_event == picoquic_callback_stateless_reset) return 0;
         server_ctx = (slipstream_server_ctx_t*)malloc(sizeof(slipstream_server_ctx_t));
         if (server_ctx == NULL) {
             picoquic_close(cnx, PICOQUIC_ERROR_MEMORY);
@@ -942,6 +963,9 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     picoquic_quic_config_t config;
     picoquic_config_init(&config);
     config.nb_connections = max_connections;
+    /* Zero on both peers negotiates UINT64_MAX in picoquic. Advertise the
+     * server's actual inactivity limit so the peer can also expire a path. */
+    config.idle_timeout = SLIPSTREAM_SERVER_IDLE_MS;
     config.server_cert_file = server_cert;
     config.server_key_file = server_key;
 #ifdef BUILD_LOGLIB
@@ -966,6 +990,7 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
     quic->default_tp.initial_max_stream_data_bidi_remote = STREAM_WINDOW;
     quic->default_tp.active_connection_id_limit = SLIPSTREAM_CIDS_PER_PATH;
     quic->default_tp.initial_max_path_id = SLIPSTREAM_MAX_RESOLVER_PATHS - 1;
+    picoquic_set_default_handshake_timeout(quic, PICOQUIC_MICROSEC_HANDSHAKE_MAX);
     picoquic_set_cookie_mode(quic, 0);
     picoquic_set_default_priority(quic, 2);
 #ifdef BUILD_LOGLIB

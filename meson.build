@@ -189,6 +189,9 @@ executable(
 )
 
 if not meson.is_cross_build()
+  reply_test = executable('test-reply', 'scripts/test-reply.c',
+    include_directories: include_directories('include'), build_by_default: false)
+  test('reply', reply_test)
   upload_test = executable('test-upload-pacing', 'scripts/test-upload-pacing.c',
     include_directories: include_directories('include'), build_by_default: false)
   test('upload-pacing', upload_test)

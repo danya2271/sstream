@@ -82,7 +82,8 @@ static void slipstream_reset_slot(slot_t* slot) {
     slot->response_payload_limit = 0;
 }
 
-int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_socket_ctx_t* s_ctx) {
+int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_socket_ctx_t* s_ctx,
+        slipstream_reply_limit_fn limit) {
     picoquic_quic_t* quic = thread_ctx->quic;
     picoquic_packet_loop_param_t* param = thread_ctx->param;
     const picoquic_packet_loop_cb_fn loop_callback = thread_ctx->loop_callback;
@@ -257,6 +258,10 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
                         if (path < 0 || cnx->path[path]->path_is_demoted ||
                             cnx->path[path]->p_remote_cnxid == NULL) continue;
                     }
+                    if (limit) {
+                        size_t cap = limit(cnx, path, loop_time, response_buffer_size);
+                        if (cap < response_buffer_size) response_buffer_size = cap;
+                    }
                     ret = picoquic_prepare_packet_ex(cnx, path, loop_time,
                         send_buffer, response_buffer_size, &send_length,
                         &peer_addr, &local_addr, &if_index, send_msg_ptr);
@@ -405,10 +410,11 @@ int slipstream_packet_loop_(picoquic_network_thread_ctx_t* thread_ctx, picoquic_
 }
 
 void* slipstream_packet_loop(picoquic_network_thread_ctx_t* thread_ctx) {
-    return slipstream_packet_loop_bound(thread_ctx, NULL);
+    return slipstream_packet_loop_bound(thread_ctx, NULL, NULL);
 }
 
-void* slipstream_packet_loop_bound(picoquic_network_thread_ctx_t* thread_ctx, const struct sockaddr_in* local) {
+void* slipstream_packet_loop_bound(picoquic_network_thread_ctx_t* thread_ctx, const struct sockaddr_in* local,
+        slipstream_reply_limit_fn limit) {
     const picoquic_packet_loop_param_t* param = thread_ctx->param;
     if (!param->do_not_use_gso && param->encode != NULL && !param->is_client) {
         DBG_FATAL_PRINTF("%s", "GSO disabled because encoding is enabled and server mode");
@@ -438,7 +444,7 @@ void* slipstream_packet_loop_bound(picoquic_network_thread_ctx_t* thread_ctx, co
     const int receive_buffer = param->is_client ? 512 * 1024 : 2 * 1024 * 1024;
     (void)setsockopt(s_ctx.fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
     thread_ctx->thread_is_ready = 1;
-    thread_ctx->return_code = slipstream_packet_loop_(thread_ctx, &s_ctx);
+    thread_ctx->return_code = slipstream_packet_loop_(thread_ctx, &s_ctx, limit);
     thread_ctx->thread_is_ready = 0;
 
     /* Close the sockets */

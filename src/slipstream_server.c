@@ -29,6 +29,8 @@
 #include "picoquic_config.h"
 #include "picoquic_logger.h"
 #include "slipstream.h"
+#include "slipstream_reply.h"
+#include "slipstream_schedule.h"
 #include "slipstream_inline_dots.h"
 #include "../include/slipstream_server_cc.h"
 #include "slipstream_slot.h"
@@ -146,6 +148,7 @@ typedef struct {
     size_t ceiling, cap;
     unsigned bad, good;
     bool initialized;
+    slipstream_reply_t reply;
 } response_path_t;
 
 typedef struct st_slipstream_server_ctx_t {
@@ -569,27 +572,83 @@ static void slipstream_server_free_context(slipstream_server_ctx_t* server_ctx) 
     free(server_ctx);
 }
 
+static response_path_t* response_window(slipstream_server_ctx_t* server, picoquic_path_t* path) {
+    picoquic_cnx_t* cnx = server->cnx;
+    response_path_t* window = NULL;
+    for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
+        response_path_t* candidate = &server->responses[i];
+        if (candidate->initialized && candidate->id == path->unique_path_id) {
+            window = candidate;
+            break;
+        }
+        if (!candidate->initialized || picoquic_get_path_id_from_unique(cnx, candidate->id) < 0)
+            window = candidate;
+    }
+    if (window && (!window->initialized || window->id != path->unique_path_id)) {
+        *window = (response_path_t){ .id = path->unique_path_id, .initialized = true,
+            .sent = picoquic_get_sequence_number(cnx, path, picoquic_packet_context_application),
+            .lost = path->nb_losses_found, .spurious = path->nb_spurious };
+    }
+    return window;
+}
+
+static size_t adaptive_reply_limit(picoquic_cnx_t* cnx, int pi, uint64_t now, size_t room) {
+    slipstream_server_ctx_t* server = picoquic_get_callback_context(cnx);
+    if (!server || server->cnx != cnx || !server->adaptive || cnx->cnx_state != picoquic_state_ready ||
+        pi < 0 || pi >= cnx->nb_paths) return SS_REPLY_BASE;
+    picoquic_path_t* path = cnx->path[pi];
+    if (!path->challenge_verified || path->path_is_demoted || path->challenge_failed) return SS_REPLY_BASE;
+    response_path_t* window = response_window(server, path);
+    if (!window) return SS_REPLY_BASE;
+    if (window->cap) return window->cap;
+    slipstream_reply_t* r = &window->reply;
+    size_t old = r->accepted, probe = r->probe;
+    /* Do not run size trials across strongly asymmetric paths. Their ACK
+     * clocks can be several windows apart, distorting short rate samples. */
+    bool uneven = false;
+    if (!r->probe && r->accepted < server->response_limit && now >= r->retry_at) {
+        for (int j = 0; j < cnx->nb_paths; ++j) {
+            picoquic_path_t* peer = cnx->path[j];
+            if (j == pi || !peer->challenge_verified || peer->path_is_demoted || peer->path_is_standby ||
+                !peer->rtt_sample) continue;
+            if (!slipstream_poll_pair_ok(path->smoothed_rtt, peer->smoothed_rtt)) {
+                uneven = true;
+                break;
+            }
+        }
+    }
+    size_t limit = slipstream_reply_budget(r, now,
+        picoquic_get_sequence_number(cnx, path, picoquic_packet_context_application),
+        path->delivered, path->nb_losses_found, path->send_mtu, path->send_mtu_max_tried,
+        room, server->response_limit, path->smoothed_rtt,
+        uneven || path->nb_retransmit || path->mtu_probe_sent || path->path_is_standby);
+    if (old != r->accepted || probe != r->probe)
+        SERVER_STREAM_LOG("Server reply path=%llu accepted=%zu probe=%zu mtu=%zu\n",
+            (unsigned long long)window->id, r->accepted, r->probe, path->send_mtu);
+    /* Reset only a failed elevated trial, once the cooldown has expired
+     * and a new busy window justifies another PMTU probe. */
+    if (!probe && r->probe && path->send_mtu_max_tried >= SS_REPLY_BASE)
+        path->send_mtu_max_tried = 0;
+    /* A delayed ACK for an old probe cannot reopen a rejected step. */
+    if (path->send_mtu > limit && !r->probe) {
+        path->send_mtu = limit;
+        path->send_mtu_max_tried = limit;
+    }
+    return limit;
+}
+
 static void update_response_limits(slipstream_server_ctx_t* server) {
     picoquic_cnx_t* cnx = server->cnx;
     if (!server->adaptive || cnx->cnx_state != picoquic_state_ready) return;
     for (int pi = 0; pi < cnx->nb_paths; ++pi) {
         picoquic_path_t* path = cnx->path[pi];
         if (!path->challenge_verified || path->path_is_demoted) continue;
-        response_path_t* window = NULL;
-        for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
-            response_path_t* candidate = &server->responses[i];
-            if (candidate->initialized && candidate->id == path->unique_path_id) {
-                window = candidate;
-                break;
-            }
-            if (!candidate->initialized || picoquic_get_path_id_from_unique(cnx, candidate->id) < 0)
-                window = candidate;
-        }
+        response_path_t* window = response_window(server, path);
         if (!window) continue;
         uint64_t sent = picoquic_get_sequence_number(cnx, path, picoquic_packet_context_application);
         uint64_t lost = path->nb_losses_found;
         uint64_t spurious = path->nb_spurious;
-        if (!window->initialized || window->id != path->unique_path_id || sent < window->sent ||
+        if (sent < window->sent ||
             lost < window->lost || spurious < window->spurious) {
             *window = (response_path_t){ .id = path->unique_path_id, .initialized = true,
                 .sent = sent, .lost = lost, .spurious = spurious };
@@ -610,7 +669,10 @@ static void update_response_limits(slipstream_server_ctx_t* server) {
         window->good = permille <= 20 ? window->good + 1 : 0;
         size_t target = window->cap ? window->cap : window->ceiling;
         if (window->bad >= 2) {
-            target = MAX(512u, target - target / 8);
+            if (window->reply.accepted && target > SS_REPLY_BASE) {
+                target = window->ceiling = SS_REPLY_BASE;
+                slipstream_reply_reset(&window->reply, picoquic_current_time(), target);
+            } else target = MAX(512u, target - target / 8);
             window->bad = 0;
         } else if (window->cap && window->good >= 5) {
             target = MIN(window->ceiling, target + 32);
@@ -848,6 +910,9 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
         fprintf(stderr, "Server MTU %d is too large for DNS TXT responses; using %d\n", mtu, SLIPSTREAM_SERVER_MTU_MAX);
         mtu = SLIPSTREAM_SERVER_MTU_MAX;
     }
+    const char* setting = getenv("SSTREAM_ADAPTIVE_MTU");
+    bool step_mtu = setting && strcmp(setting, "1") == 0 && mtu > SS_REPLY_BASE;
+    if (step_mtu && mtu > SS_REPLY_MAX) mtu = SS_REPLY_MAX;
     default_context.response_limit = (size_t)mtu;
     const int initial_mtu = mtu < SLIPSTREAM_SERVER_MTU_INITIAL ? mtu : SLIPSTREAM_SERVER_MTU_INITIAL;
     const int mtu_probe_ceiling = mtu + (listen_ipv6 ? 48 : 28);
@@ -941,7 +1006,8 @@ int picoquic_slipstream_server(int server_port, bool listen_ipv6, int mtu, const
 #ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
 #endif
-    slipstream_packet_loop_bound(&thread_ctx, listen_ipv4 != NULL ? &local : NULL);
+    slipstream_packet_loop_bound(&thread_ctx, listen_ipv4 != NULL ? &local : NULL,
+        step_mtu ? adaptive_reply_limit : NULL);
     ret = thread_ctx.return_code;
 
     picoquic_free(quic);

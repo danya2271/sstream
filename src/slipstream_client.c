@@ -104,6 +104,8 @@ typedef struct {
     bool slow;
     slipstream_share_t share;
     uint64_t measured, last_delivered, last_received, up_rate, down_rate;
+    uint64_t last_replies;
+    unsigned reply_qps, reply_size;
     slipstream_upload_sample_t upload;
     slipstream_poll_sample_t polls;
     uint64_t probe_progress, probe_sequence, last_empty;
@@ -120,6 +122,7 @@ typedef struct {
     bool attempted;
     bool qualified;
     bool proven;
+    unsigned warm_rank;
 } resolver_t;
 
 typedef struct {
@@ -1093,9 +1096,9 @@ static void report_status(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver_path_t* sample = &ctx->resolvers[i].path;
         if (!sample->verified || elapsed(now, sample->last_rx) > SLIPSTREAM_RESOLVER_SAMPLE_STALE_US) continue;
         if (sample->share.upload_gap_us) paced++;
-        fprintf(stderr, "%zu:%c:%llu:%llu:%llu,", i+1, "NIBSR"[sample->share.role],
+        fprintf(stderr, "%zu:%c:%llu:%llu:%llu:%u:%u,", i+1, "NIBSR"[sample->share.role],
                 (unsigned long long)sample->up_rate, (unsigned long long)sample->down_rate,
-                (unsigned long long)sample->share.upload_gap_us);
+                (unsigned long long)sample->share.upload_gap_us, sample->reply_qps, sample->reply_size);
     }
     fprintf(stderr, " queries=%llu responses=%llu empty=%llu empty_permille=%llu repeats=%llu tx_per_query=%llu direction=%u limit=%s",
             (unsigned long long)queries, (unsigned long long)responses, (unsigned long long)empty,
@@ -1162,6 +1165,7 @@ static void start_search(slipstream_client_ctx_t* ctx, uint64_t now) {
     slipstream_client_use_legacy_queries(ctx);
     for (size_t i = 0; i < ctx->server_address_count; ++i) {
         resolver_t* resolver = &ctx->resolvers[i];
+        resolver->warm_rank = 0;
         resolver->attempted = false;
         resolver->qualified = false;
         /* A tunnel that was working must not come back only after the
@@ -1188,6 +1192,7 @@ static void reset_probe_history(slipstream_client_ctx_t* ctx) {
     for (size_t i = 0; i < ctx->server_address_count; ++i) {
         resolver_t* resolver = &ctx->resolvers[i];
         resolver->backoff = resolver->retry_at = 0;
+        resolver->warm_rank = 0;
         resolver->proven = resolver->attempted = false;
     }
     for (size_t i = 0; i < SLIPSTREAM_MAX_RESOLVER_PATHS; ++i) {
@@ -1271,6 +1276,9 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
     }
     if (empty == NULL || now < ctx->next_launch || busy >= SLIPSTREAM_LEGACY_PATHS) return;
 
+    /* Preserve the provider's first slot. Let at most two recent peers
+     * race it; hints never count as a successful handshake. */
+    bool warm = ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE && !ctx->ready && busy > 0 && busy < 3;
     size_t index = SIZE_MAX;
     uint64_t retry = UINT64_MAX;
     for (size_t n = 0; n < ctx->server_address_count; ++n) {
@@ -1281,7 +1289,10 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
             if (resolver->retry_at < retry) retry = resolver->retry_at;
         } else if (!resolver->attempted) {
             if (index == SIZE_MAX) index = i;
-            if (!background || resolver->proven) {
+            if (warm) {
+                unsigned prior = ctx->resolvers[index].warm_rank;
+                if (resolver->warm_rank && (!prior || resolver->warm_rank < prior)) index = i;
+            } else if (!background || resolver->proven) {
                 index = i;
                 break;
             }
@@ -1311,11 +1322,21 @@ static void race_resolvers(picoquic_quic_t* quic, slipstream_client_ctx_t* ctx, 
     }
     resolver->attempted = true;
     resolver->retry_at = 0;
-    ctx->cursor = (index + 1) % ctx->server_address_count;
+    if (!warm || !resolver->warm_rank || index == ctx->cursor)
+        ctx->cursor = (index + 1) % ctx->server_address_count;
     uint64_t stagger = RESOLVER_STAGGER_US;
     if (ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
-        if (!ctx->ready) stagger = busy < 2 ? 80000 : 45000;
-        else if (retry_silent) stagger = 500000;
+        if (!ctx->ready) {
+            stagger = busy < 2 ? 80000 : 45000;
+            if (busy < 2) {
+                for (size_t j = 0; j < ctx->server_address_count; ++j) {
+                    if (ctx->resolvers[j].warm_rank && !ctx->resolvers[j].attempted) {
+                        stagger = 25000;
+                        break;
+                    }
+                }
+            }
+        } else if (retry_silent) stagger = 500000;
         else if (now < ctx->bulk_until) stagger = 70000;
     }
     ctx->next_launch = now + stagger;
@@ -1494,7 +1515,7 @@ static void pace_queries(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver_path_t* sample = &ctx->resolvers[i].path;
         bool eligible = sample->id == path->unique_path_id && path->challenge_verified &&
             !path->path_is_standby && !path->path_is_demoted && !path->challenge_failed;
-        uint64_t replies = picoquic_sack_list_last(&path->ack_ctx.sack_list);
+        uint64_t replies = sample->share.rx.replies;
         if (download && eligible && slipstream_poll_interrupted(&sample->polls, now,
                 path->pkt_ctx.send_sequence, replies)) interrupted = true;
         sample->share.poll_gap_us = slipstream_poll_interval(&sample->polls, now,
@@ -1546,6 +1567,17 @@ static void measure_delivery(slipstream_client_ctx_t* ctx, uint64_t now) {
         size_t i = slipstream_client_find_resolver_by_path_id(ctx, ctx->cnx, path->unique_path_id);
         if (i == SIZE_MAX) continue;
         resolver_path_t* sample = &ctx->resolvers[i].path;
+        uint64_t replies = sample->share.rx.replies;
+        unsigned size = slipstream_rx_size(&sample->share.rx);
+        sample->reply_qps = sample->reply_size = 0;
+        if (fresh && sample->verified && path->challenge_verified && !path->path_is_demoted &&
+            !path->challenge_failed && !path->path_is_standby && sample->measured == now - dt &&
+            sample->id == path->unique_path_id && replies >= sample->last_replies + 8 &&
+            size && ctx->direction == SS_DOWNLOAD) {
+            sample->reply_qps = (unsigned)MIN(10000u, (replies - sample->last_replies) * 1000000 / dt);
+            sample->reply_size = size;
+        }
+        sample->last_replies = replies;
         if (sample->measured && sample->id == path->unique_path_id && !path->path_is_standby &&
             path->delivered >= sample->last_delivered && path->received >= sample->last_received) {
             if (sample->verified && !path->path_is_demoted && path->challenge_verified &&
@@ -1633,6 +1665,9 @@ static void adaptive_hints(slipstream_client_ctx_t* ctx, uint64_t now) {
         resolver->path.up_rate = resolver->path.down_rate = resolver->path.loss_permille = 0;
         resolver->path.measured = resolver->path.loss_since = 0;
         resolver->path.reserve_until = 0;
+        resolver->path.share.rx = (slipstream_rx_t){0};
+        resolver->path.last_replies = resolver->path.reply_size = resolver->path.reply_qps = 0;
+        resolver->path.share.quiet_until = 0;
         resolver->path.share.role = SS_NORMAL;
         resolver->path.upload = (slipstream_upload_sample_t){0};
         resolver->path.share.upload_gap_us = 0;
@@ -1661,6 +1696,7 @@ static void recheck_silent_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         cnx->nb_paths < 2 || cnx->cnx_state != picoquic_state_ready) return;
     ctx->next_liveness = now + 200000;
     uint64_t freshest = 0;
+    size_t quiet[SLIPSTREAM_MAX_RESOLVER_PATHS], quiet_count = 0;
     size_t pending[SLIPSTREAM_MAX_RESOLVER_PATHS];
     size_t count = 0;
     for (int pi = 0; pi < cnx->nb_paths; ++pi) {
@@ -1690,9 +1726,18 @@ static void recheck_silent_paths(slipstream_client_ctx_t* ctx, uint64_t now) {
         uint64_t seq = path->pkt_ctx.send_sequence;
         bool unanswered = seq >= sample->probe_sequence && seq - sample->probe_sequence >= 3;
         if (!path->nb_retransmit && !unanswered) continue;
+        if (ctx->power_profile == SLIPSTREAM_POWER_ADAPTIVE && unanswered &&
+            age >= MAX(350000u, 3 * path->smoothed_rtt) && quiet_count < SLIPSTREAM_MAX_RESOLVER_PATHS)
+            quiet[quiet_count++] = i;
         if (age < MAX(750000u, 6 * path->smoothed_rtt)) continue;
         if (age < 1800000 && elapsed(now, sample->last_empty) < 600000) continue;
         if (count < SLIPSTREAM_MAX_RESOLVER_PATHS) pending[count++] = i;
+    }
+    if (elapsed(now, freshest) < 200000) {
+        for (size_t n = 0; n < quiet_count; ++n) {
+            resolver_path_t* sample = &ctx->resolvers[quiet[n]].path;
+            sample->share.quiet_until = now + 250000;
+        }
     }
     if (!count || elapsed(now, freshest) > 1800000) return;
     bool changed = false;
@@ -2460,6 +2505,15 @@ int picoquic_slipstream_client(int listen_port, struct st_address_t* server_addr
     }
     start_search(&client_ctx, current_time);
     if (power_profile == SLIPSTREAM_POWER_ADAPTIVE) {
+        /* Only one-based launch indices, ranked by recent stable delivery. */
+        const char* hints = getenv("SSTREAM_WARM_PATHS");
+        for (unsigned rank = 1; hints && *hints && rank <= 2; ++rank) {
+            char* end;
+            unsigned long index = strtoul(hints, &end, 10);
+            if (!index || index > server_address_count || (*end && *end != ',')) break;
+            client_ctx.resolvers[index-1].warm_rank = rank;
+            hints = *end ? end + 1 : NULL;
+        }
         load_tier_hint(&client_ctx.up_tier, getenv("SSTREAM_UP_HINT"));
         load_tier_hint(&client_ctx.down_tier, getenv("SSTREAM_DOWN_HINT"));
     }

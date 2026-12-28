@@ -18,7 +18,26 @@ function(slipstream_path_capacity)
   get_target_property(sources picoquic-core SOURCES)
   foreach(unit packet frames loss_recovery)
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/picoquic/${unit}.c" code)
-    if(unit STREQUAL "loss_recovery")
+    if(unit STREQUAL "packet")
+      # Record only successfully decoded 1-RTT packets, never unverified
+      # UDP lengths, skipped packet numbers or empty DNS replies.
+      set(old [=[path_x->received += (uint64_t)ph->offset + ph->payload_length +
+                    picoquic_get_checksum_length(cnx, picoquic_epoch_1rtt);]=])
+      set(new [=[uint64_t received_size = (uint64_t)ph->offset + ph->payload_length +
+                    picoquic_get_checksum_length(cnx, picoquic_epoch_1rtt);
+                path_x->received += received_size;
+                if (cnx->client_mode && path_x->app_path_ctx) {
+                    slipstream_share_t* share = path_x->app_path_ctx;
+                    slipstream_rx_note(&share->rx, received_size);
+                    share->quiet_until = 0;
+                }]=])
+      string(FIND "${code}" "${old}" offset)
+      if(offset EQUAL -1)
+        message(FATAL_ERROR "Review the authenticated receive counter")
+      endif()
+      string(REPLACE "${old}" "${new}" code "${code}")
+      set(code "#include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include/slipstream_schedule.h\"\n${code}")
+    elseif(unit STREQUAL "loss_recovery")
       # An ACK trap is a sequence placeholder, not a transmitted packet.
       # With a retransmission already selected on another path we only
       # update this queue's timer. Match the regular dequeue loop: request

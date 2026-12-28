@@ -25,6 +25,29 @@ typedef struct {
     slipstream_part_t parts[SLIPSTREAM_SHORT_PARTS];
 } slipstream_short_t;
 
+/* Count only authenticated 1-RTT packets. A single PMTU probe does not
+ * qualify as a working size; require repeated delivery in the same window. */
+typedef struct {
+    uint64_t replies;
+    unsigned sizes[5];
+} slipstream_rx_t;
+
+static const unsigned slipstream_steps[] = {650, 850, 930, 1000, 1080};
+
+static inline void slipstream_rx_note(slipstream_rx_t* rx, uint64_t length) {
+    rx->replies++;
+    for (unsigned i = 0; i < 5 && length >= slipstream_steps[i]; ++i) rx->sizes[i]++;
+}
+
+static inline unsigned slipstream_rx_size(slipstream_rx_t* rx) {
+    unsigned size = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (rx->sizes[i] >= 4) size = slipstream_steps[i];
+        rx->sizes[i] = 0;
+    }
+    return size;
+}
+
 /* The sender calls this only for peers already authorized by the QUIC
  * scheduler (priority, pacing and congestion window). Use a short epoch so
  * a path returning from standby never has a large backlog to catch up on. */
@@ -34,6 +57,8 @@ typedef struct {
     unsigned weight, poll_weight;
     uint8_t role;
     bool download;
+    uint64_t quiet_until;
+    slipstream_rx_t rx;
     unsigned query_limit; /* Optional client-side resolver cap, independent of weight. */
 } slipstream_share_t;
 
@@ -63,8 +88,8 @@ static inline bool slipstream_poll_interrupted(const slipstream_poll_sample_t* s
         replies - sample->replies < 2;
 }
 
-/* Estimate useful response cadence on each validated path. Packet number gaps
- * are only a hint; never suppress ACKs, stream traffic, retransmits or PTO. */
+/* Compare send sequences with authenticated replies per validated path.
+ * This is only a hint; never suppress ACKs, stream traffic, retransmits or PTO. */
 static inline uint64_t slipstream_poll_interval(slipstream_poll_sample_t* sample,
         uint64_t now, uint64_t sent, uint64_t replies, uint64_t previous, bool download) {
     slipstream_poll_sample_t last = *sample;
@@ -73,7 +98,10 @@ static inline uint64_t slipstream_poll_interval(slipstream_poll_sample_t* sample
         sent < last.sent || replies == UINT64_MAX || replies < last.replies) return 0;
     uint64_t asked = sent - last.sent, answered = replies - last.replies;
     if (answered >= 4 && asked >= 8 && asked > answered && asked - answered >= (asked + 4) / 5) {
-        uint64_t gap = (now - last.at) * 52 / 100 / answered;
+        /* Higher deficits need a little more spacing; retain ample
+         * headroom above the observed successful response rate. */
+        unsigned factor = asked >= 2 * answered ? 64 : 52;
+        uint64_t gap = (now - last.at) * factor / 100 / answered;
         if (gap > 40000) gap = 40000;
         return previous ? (previous + gap) / 2 : gap;
     }
@@ -129,6 +157,9 @@ static inline unsigned slipstream_weight(uint64_t rate, uint64_t peak) {
 static inline uint64_t slipstream_route_rank(slipstream_share_t* share, uint64_t now,
         uint64_t sent, uint64_t last, bool interactive, bool poll) {
     if (!share || !share->role) return last;
+    /* A recent responder gets first choice, not exclusive use. Never
+     * remove an eligible path, resubmit data or interfere with a PTO. */
+    if (now < share->quiet_until && interactive) return UINT64_MAX - 2;
     /* Break ties between responsive peers by least recent use. Avoid
      * repeatedly choosing path[0] just because it comes first. */
     if (interactive) {

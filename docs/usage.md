@@ -45,6 +45,18 @@ With an Adaptive peer the server also reduces response size independently on
 paths with persistent loss, then gradually restores it after clean intervals.
 The configured MTU and each DNS response's size budget still apply.
 
+For opt-in per-path reply trials, start the server with `SSTREAM_ADAPTIVE_MTU=1`
+and `--mtu 1080`. The initial 650-byte ceiling and ordinary discovery up
+to 850 are unchanged. Only a validated Adaptive path with sustained traffic
+can try 930, 1000 and 1080 bytes. Each step needs an acknowledged QUIC
+PMTU probe and at least 2% more acknowledged bytes/s in a short comparison.
+Loss, insufficient delivery or a timeout reject the step. If replies stop
+advancing despite continued sends, boosted paths fall back to 850 without
+waiting for a full PTO. A rejected step gets a 30-second cooldown. The
+QNAME budget still limits each packet to 1232 DNS bytes, including overhead.
+Other profiles keep the 850 ceiling in this mode. To disable the trials and
+restore that ceiling, set `--mtu 850` (without the variable, MTU is static).
+
 #### Client
 
 The client is placed inside the restricted network.
@@ -78,6 +90,11 @@ in-flight attempts. These hints never replace path validation.
 The first confirmed connection owns the local streams. Other candidates must
 pass an independent handshake and QUIC path validation before being counted.
 Healthy paths share the session; replacing a path does not replay TCP data.
+Adaptive can first lower the route's priority for new short requests for
+250 ms after at least three unanswered packets and 350 ms or three smoothed
+RTTs of silence (whichever is longer), while another path has made progress
+within 200 ms. An authenticated reply clears the hint. This does not delay
+polls or trigger retransmissions.
 During a transfer the client can revalidate a silent route and requeue its
 outstanding packets on the same connection. `SSTREAM recheck index=N pto=P`
 requires a PTO or three sends without QUIC progress, at least 750 ms and
@@ -175,7 +192,11 @@ controller at launch; the client does not switch it during a session.
 `verified`, the primary path's loss in parts per thousand and query MTU in
 bytes, interval TCP payload counters (`tx`, `rx`, `elapsed_ms`) and a list
 of `index:rtt_ms:loss` samples. Indices refer to the current launch only.
-`rates` lists `index:role:upload_Bps:download_Bps:gap_us`. Rates are smoothed
+`rates` lists `index:role:upload_Bps:download_Bps:gap_us:reply_qps:reply_size`.
+The last two fields are optional for older clients. They describe a recent
+bulk download sample: authenticated replies/s and the largest QUIC size
+step reached at least four times (both zero without a sample). The first
+two byte rates are smoothed
 QUIC estimates, not application byte totals. Roles are I (interactive), B
 (bulk), S (support), R (reserve), N (non-Adaptive or not yet ranked).
 `direction` is a bit mask: 1 upload, 2 download, 3 concurrent. `queries`,
@@ -216,6 +237,14 @@ hint (`SSTREAM_UP_HINT` or `SSTREAM_DOWN_HINT`, `count:bytes_per_second`).
 The hint is rechecked after about 3.5 seconds of qualifying traffic. Network
 changes and reconnects clear the in-process estimates. No wire changes.
 
+Android remembers recent successful reply sizes, rates, losses and RTTs
+in six-hour slots, scoped to the same provider, transport and server, for
+at most 24 hours. `SSTREAM_WARM_PATHS` can supply up to two comma-separated,
+one-based indices from this launch. The first configured resolver retains
+its place; recent peers may start sooner, never skipping authentication or
+forcing a packet size. Neither explicit DNS lists nor manual fallback lists
+use this warm race. Reconnects and network changes clear the hint.
+
 A separate upload control samples active paths between packet batches, at
 most once every 400 ms, from 5 kB/s even during downloads. A reduced pool
 also spaces bulk traffic using its observed aggregate response rate to avoid
@@ -237,9 +266,10 @@ least four times the other, retain ordinary polling and request priority.
 Do not replace an empty poll with a repeat for this pair.
 
 During bulk downloads with two or three active paths, the client compares
-per-path QUIC packet sequence advances every 400 ms. A deficit of at least
+per-path sends with authenticated 1-RTT replies every 400 ms. A deficit of at least
 20% with eight sends and four replies can space optional empty polls at
-52% of the estimated reply interval (up to 40 ms). This is an estimate,
+52% of the estimated reply interval (64% for deficits of at least half,
+up to 40 ms). This is an estimate,
 not an exact DNS loss count. If a queried path shows fewer than two replies
 in a sample, all paths resume ordinary polling for 3.2 s. The next sample
 can extend that window. ACKs, stream frames, retransmissions and PTO
